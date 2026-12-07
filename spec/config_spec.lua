@@ -100,9 +100,55 @@ describe("config.build", function()
         assert.falsy(config.build("name=payments"))
     end)
 
+    it("accepts new options and rejects invalid values for them", function()
+        local custom = { name = "vegas", update = function(s) return s end }
+        local cfg = assert(config.build({
+            name = "api",
+            shared_dict = "adaptive_limit",
+            algorithm = custom,
+            latency_source = "upstream_header_time",
+            rtt_aggregation = "geometric_mean",
+            dry_run = true,
+            priority_thresholds = { low = 0.6, normal = 0.9, high = 1.0 },
+            limit_cache_ttl = 0.05,
+            retry_after_jitter = 0.5,
+            probe_stagger = false,
+        }))
+        assert.are.equal("vegas", cfg.algorithm)
+        assert.are.equal(custom, cfg.custom_algorithm)
+        assert.are.equal("upstream_header_time", cfg.latency_source)
+        assert.are.equal("geometric_mean", cfg.rtt_aggregation)
+        assert.True(cfg.dry_run)
+        assert.are.equal(0.6, cfg.priority_thresholds.low)
+        assert.are.equal(0.05, cfg.limit_cache_ttl)
+        assert.are.equal(0.5, cfg.retry_after_jitter)
+        assert.False(cfg.probe_stagger)
+        assert.are.equal("1", cfg.retry_after_header)
+
+        local invalid = {
+            { name = "x", shared_dict = "d", rtt_aggregation = "median" },
+            { name = "x", shared_dict = "d", dry_run = "yes" },
+            { name = "x", shared_dict = "d", probe_stagger = 1 },
+            { name = "x", shared_dict = "d", limit_cache_ttl = -0.1 },
+            { name = "x", shared_dict = "d", retry_after_jitter = -0.1 },
+            { name = "x", shared_dict = "d", retry_after_jitter = 1.5 },
+            { name = "x", shared_dict = "d", priority_thresholds = "low" },
+            { name = "x", shared_dict = "d", priority_thresholds = {} },
+            { name = "x", shared_dict = "d", priority_thresholds = { low = 0 } },
+            { name = "x", shared_dict = "d", priority_thresholds = { low = 1.1 } },
+            { name = "x", shared_dict = "d", priority_thresholds = { [""] = 0.5 } },
+            { name = "x", shared_dict = "d", algorithm = {} },
+            { name = "x", shared_dict = "d", algorithm = { name = "", update = function() end } },
+        }
+        for i = 1, #invalid do
+            assert.falsy(config.build(invalid[i]), "invalid case " .. i .. " accepted")
+        end
+    end)
+
     it("rejects non-finite numeric options", function()
         local fields = {
-            "retry_after", "stale_threshold", "aggregation_grace",
+            "retry_after", "retry_after_jitter", "limit_cache_ttl",
+            "stale_threshold", "aggregation_grace",
             "rtt_tolerance", "min_gradient", "smoothing", "headroom_min",
             "headroom_max", "baseline_alpha", "sample_alpha",
             "overload_failure_ratio", "overload_backoff", "aimd_increment",

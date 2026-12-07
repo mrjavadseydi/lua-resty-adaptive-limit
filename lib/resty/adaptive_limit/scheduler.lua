@@ -19,6 +19,15 @@ local _M = {
 
 local function tick(premature)
     if premature or not _M.running then
+        if premature then
+            local order = runtime.order
+            for i = 1, #order do
+                local limiter = order[i]
+                if limiter._started and limiter.on_worker_exiting then
+                    pcall(limiter.on_worker_exiting, limiter)
+                end
+            end
+        end
         _M.running = false
         return
     end
@@ -29,11 +38,13 @@ local function tick(premature)
 
     for i = 1, #order do
         local limiter = order[i]
-        local ok, err = pcall(limiter.tick, limiter, now, worker_id)
-        if not ok then
-            limiter.timer_failures = (limiter.timer_failures or 0) + 1
-            pcall(limiter.rate_limited_log, limiter, "tick", ngx_ERR,
-                "scheduler tick failed: ", tostring(err))
+        if limiter._started then
+            local ok, err = pcall(limiter.tick, limiter, now, worker_id)
+            if not ok then
+                limiter.timer_failures = (limiter.timer_failures or 0) + 1
+                pcall(limiter.rate_limited_log, limiter, "tick", ngx_ERR,
+                    "scheduler tick failed: ", tostring(err))
+            end
         end
     end
 end

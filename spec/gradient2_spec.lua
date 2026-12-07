@@ -38,7 +38,9 @@ end
 local function state_of(next_state)
     return { limit = next_state.limit, long_rtt = next_state.long_rtt,
         short_rtt = next_state.short_rtt, gradient = next_state.gradient,
-        probe_restore = next_state.probe_restore }
+        probe_restore = next_state.probe_restore,
+        probe_start = next_state.probe_start,
+        probe_due = next_state.probe_due }
 end
 
 describe("gradient2", function()
@@ -70,11 +72,12 @@ describe("gradient2", function()
         local state = { limit = 100, long_rtt = 0.020, short_rtt = 0.060 }
         -- short' = 0.060; long' = 0.020 (frozen: the window is saturated)
         -- gradient = clamp(2*0.020/0.060 = 0.6666.., 0.5, 1) = 0.6666..
-        -- candidate = 66.666.. + 10 = 76.666..; limit' = 50 + 38.333.. = 88.333..
+        -- congested (gradient < 1): headroom suppressed -> candidate = 66.666..
+        -- limit' = 50 + 33.333.. = 83.333..
         local next_state = assert(common.safe_update(g2, state,
             healthy_window(1000, 0.060), base_cfg()))
         assert.True(near(next_state.gradient, 0.6666666666666666))
-        assert.True(near(next_state.limit, 88.33333333333333))
+        assert.True(near(next_state.limit, 83.33333333333333))
         assert.True(near(next_state.long_rtt, 0.020))
     end)
 
@@ -102,21 +105,23 @@ describe("gradient2", function()
         m.window = 29
         local s1 = assert(common.safe_update(g2, state, m, cfg))
         assert.is_nil(s1.probe_restore)
-        -- window 30: normal update (limit' = 50 + (100*0.9090.. + 10)*0.5
-        -- = 100.4545..), then published for the probe at probe_fraction x
-        -- the Little's-law capacity estimate: 100.4545.. * 0.5 * (0.020 /
-        -- 0.044) = 22.8305..
+        -- window 30: normal update (gradient = 2*0.020/0.044 = 0.9090..,
+        -- headroom suppressed when congested -> limit' = 50 + 100*0.9090..*0.5
+        -- = 95.4545..), then published for the probe at probe_fraction x
+        -- the Little's-law capacity estimate: 95.4545.. * 0.5 * (0.020 /
+        -- 0.044) = 21.6942..
         m.window = 30
         local s2 = assert(common.safe_update(g2, state, m, cfg))
-        assert.True(near(s2.probe_restore, 100.45454545454545))
-        assert.True(near(s2.limit, 22.830578512396694))
+        assert.True(near(s2.probe_restore, 95.45454545454545))
+        assert.True(near(s2.limit, 21.694214876033058))
+        assert.are.equal(30, s2.probe_start)
         -- window 31 is polluted by pre-probe admissions: held at the
         -- probe limit, nothing learned
         m.window = 31
         m.mean_rtt = 0.030
         local s3 = assert(common.safe_update(g2, state_of(s2), m, cfg))
         assert.True(s3.held)
-        assert.True(near(s3.limit, 22.830578512396694))
+        assert.True(near(s3.limit, 21.694214876033058))
         assert.True(near(s3.long_rtt, 0.020))
         assert.True(near(s3.short_rtt, 0.044))
         -- window 32 ran entirely at the probe limit and restores it.
@@ -127,7 +132,7 @@ describe("gradient2", function()
         m.mean_rtt = 0.025
         local s4 = assert(common.safe_update(g2, state_of(s3), m, cfg))
         assert.is_nil(s4.probe_restore)
-        assert.True(near(s4.limit, 100.45454545454545))
+        assert.True(near(s4.limit, 95.45454545454545))
         assert.True(near(s4.long_rtt, 0.020))
         -- latency that did not fall with concurrency is service time
         m.mean_rtt = 0.040
@@ -361,12 +366,93 @@ describe("gradient2", function()
 
     it("clamps the gradient at min_gradient under extreme queueing", function()
         local state = { limit = 100, long_rtt = 0.020, short_rtt = 1.0 }
-        -- gradient = clamp(2*0.024/1.0 = 0.048, 0.5, 1) = 0.5
-        -- candidate = 50 + 10 = 60; limit' = 80
+        -- gradient = clamp(2*0.020/1.0 = 0.04, 0.5, 1) = 0.5
+        -- congested: headroom suppressed -> candidate = 50; limit' = 75
         local next_state = assert(common.safe_update(g2, state,
             healthy_window(1000, 1.0), base_cfg()))
         assert.are.equal(0.5, next_state.gradient)
-        assert.True(near(next_state.limit, 80.0))
+        assert.True(near(next_state.limit, 75.0))
+    end)
+
+    it("sheds small limits (<= 4) cleanly under latency congestion without growing", function()
+        local cfg = base_cfg()
+        for _, start_limit in ipairs({ 2, 3, 4, 10 }) do
+            local state = { limit = start_limit, long_rtt = 0.020, short_rtt = 0.200 }
+            local next_state = assert(common.safe_update(g2, state,
+                healthy_window(1000, 0.200), cfg))
+            assert.True(next_state.limit < start_limit,
+                "limit " .. start_limit .. " did not shed: " .. next_state.limit)
+        end
+        -- Repeated congested windows drive limit all the way down to min_limit = 1
+        local state = { limit = 4, long_rtt = 0.020, short_rtt = 0.200 }
+        for _ = 1, 15 do
+            state = state_of(assert(common.safe_update(g2, state,
+                healthy_window(1000, 0.200), cfg)))
+        end
+        assert.True(state.limit < 1.1, "small limit stuck above min_limit: " .. state.limit)
+    end)
+
+    it("does not apply a stale gradient on failure-only backoff windows", function()
+        local state = { limit = 100, long_rtt = 0.020, short_rtt = 0.020, gradient = 0.5 }
+        local next_state = assert(common.safe_update(g2, state, {
+            sample_count = 0,
+            completions = 100,
+            overload_count = 100,
+            rejected_count = 1,
+        }, base_cfg()))
+        -- Must use overload_backoff (0.80 -> candidate 80 -> limit 90), NOT
+        -- stale gradient 0.5 (which would have given candidate 50 -> limit 75).
+        assert.are.equal(90.0, next_state.limit)
+    end)
+
+    it("retries a deferred probe on the next steady window instead of waiting an interval", function()
+        local cfg = base_cfg()
+        cfg.probe_interval = 30
+        cfg.probe_fraction = 0.5
+        local state = { limit = 100, long_rtt = 0.020, short_rtt = 0.020 }
+        -- Window 30: latency jumped to 0.100 (moving) -> probe deferred
+        local m = healthy_window(1000, 0.100)
+        m.window = 30
+        local s1 = assert(common.safe_update(g2, state, m, cfg))
+        assert.is_nil(s1.probe_restore)
+        assert.True(s1.probe_due)
+        -- Once short_rtt catches up on window 32, probe starts immediately
+        local settled = state_of(s1)
+        settled.short_rtt = 0.100
+        m.window = 32
+        local s2 = assert(common.safe_update(g2, settled, m, cfg))
+        assert.is_not_nil(s2.probe_restore)
+        assert.are.equal(32, s2.probe_start)
+        assert.is_nil(s2.probe_due)
+    end)
+
+    it("staggers probe trigger windows with probe_offset and survives probe_interval changes", function()
+        local cfg = base_cfg()
+        cfg.probe_interval = 30
+        cfg.probe_fraction = 0.5
+        local state = { limit = 100, long_rtt = 0.020, short_rtt = 0.044, probe_offset = 7 }
+        local m = healthy_window(1000, 0.044)
+        -- Window 30 is NOT aligned with offset 7 -> no probe
+        m.window = 30
+        assert.is_nil(assert(common.safe_update(g2, state, m, cfg)).probe_restore)
+        -- Window 37 IS aligned with (37 - 7) % 30 == 0 -> probe starts
+        m.window = 37
+        local started = assert(common.safe_update(g2, state, m, cfg))
+        assert.is_not_nil(started.probe_restore)
+        assert.are.equal(37, started.probe_start)
+        -- Change probe_interval mid-probe (e.g. reload 30 -> 7): window 38
+        -- has 38 % 7 == 3, but probe_start = 37 keeps offset = 1 (drain hold!)
+        cfg.probe_interval = 7
+        m.window = 38
+        local drained = assert(common.safe_update(g2, state_of(started), m, cfg))
+        assert.True(drained.held)
+        assert.is_not_nil(drained.probe_restore)
+        -- Window 39 (offset = 2) restores cleanly
+        m.window = 39
+        m.mean_rtt = 0.040
+        local done = assert(common.safe_update(g2, state_of(drained), m, cfg))
+        assert.is_nil(done.probe_restore)
+        assert.True(near(done.long_rtt, 0.040))
     end)
 
     it("does not let aborts poison the baseline", function()

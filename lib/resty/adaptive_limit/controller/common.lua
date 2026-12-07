@@ -58,7 +58,10 @@ function _M.observe_rtt(state, m, cfg, overloaded)
     else
         short_rtt = ewma(short_rtt, m.mean_rtt, cfg.sample_alpha)
     end
-    if not overloaded and (m.rejected_count == 0 or long_rtt == nil) then
+    local in_cooldown = state.probe_cooldown ~= nil and m.window ~= nil
+        and m.window <= state.probe_cooldown
+    if not overloaded and not in_cooldown
+        and (m.rejected_count == 0 or long_rtt == nil) then
         long_rtt = ewma(long_rtt, short_rtt, cfg.baseline_alpha)
     end
     return short_rtt, long_rtt
@@ -94,6 +97,22 @@ function _M.validate_state(state, cfg)
         or pr < cfg.min_limit or pr > cfg.max_limit) then
         return nil, "invalid probe_restore"
     end
+    local ps = state.probe_start
+    if ps ~= nil and not is_count(ps) then
+        return nil, "invalid probe_start"
+    end
+    local po = state.probe_offset
+    if po ~= nil and not is_count(po) then
+        return nil, "invalid probe_offset"
+    end
+    local pd = state.probe_due
+    if pd ~= nil and type(pd) ~= "boolean" then
+        return nil, "invalid probe_due"
+    end
+    local pc = state.probe_cooldown
+    if pc ~= nil and not is_count(pc) then
+        return nil, "invalid probe_cooldown"
+    end
     return true
 end
 
@@ -105,7 +124,7 @@ end
 -- window has class counts exceeding sample_count. The wiring always
 -- supplies completions and rejected_count; direct callers may omit them,
 -- in which case the sum checks are skipped.
-function _M.validate_measurement(m, cfg)
+function _M.validate_measurement(m, _cfg)
     if type(m) ~= "table" then
         return nil, "measurement must be a table"
     end
@@ -187,13 +206,14 @@ end
 -- windows reseed only once sample_window has had time to drain one RTT
 -- of pre-probe admissions; otherwise the probe limit is held (up to
 -- PROBE_OFFSET_CAP) and then restored without learning the queued RTT.
-local function hold_probe(state, restore)
+local function hold_probe(state, restore, probe_start)
     return {
         limit = state.limit,
         long_rtt = _M.usable_rtt(state.long_rtt) and state.long_rtt or nil,
         short_rtt = _M.usable_rtt(state.short_rtt) and state.short_rtt or nil,
         gradient = state.gradient,
         probe_restore = restore,
+        probe_start = probe_start,
         held = true,
     }
 end
@@ -218,29 +238,51 @@ local function probe_baseline(state, mean)
     return prior
 end
 
-local function restore_probe(state, restore, long_rtt)
+local function restore_probe(state, restore, long_rtt, m, cfg)
+    -- Restoring from a reduced probe limit opens (1 - probe_fraction) * limit
+    -- empty slots at once; during the refill window(s) rejected_count can
+    -- temporarily drop to 0 while slow pre-probe stragglers are still
+    -- completing. Freeze app-limited long_rtt updates through that refill.
+    local cooldown
+    if m and m.window ~= nil and restore > state.limit
+        and cfg and type(cfg.sample_window) == "number" and cfg.sample_window > 0 then
+        local rtt = _M.usable_rtt(state.short_rtt) and state.short_rtt or 0
+        local win_span = math_ceil(rtt / cfg.sample_window)
+        if win_span < 1 then
+            win_span = 1
+        end
+        cooldown = m.window + win_span
+    end
     return {
         limit = restore,
         long_rtt = long_rtt,
         short_rtt = _M.usable_rtt(state.short_rtt) and state.short_rtt or nil,
         gradient = state.gradient,
+        probe_cooldown = cooldown,
         held = false,
     }
 end
 
 -- True when completions in this probe window were admitted under the
--- reduced limit. A completion was admitted about one RTT earlier, so
--- window offset k (1 = the window the probe was published into) is
--- clean only once k >= ceil(rtt / sample_window) + 1. Callers that do
--- not pass sample_window keep the historical "offset >= 2" rule.
-local function probe_drained(mean, sample_window, offset)
+-- reduced limit. A completion was admitted about one RTT earlier — and
+-- pre-probe admissions experienced at least the pre-probe short_rtt — so
+-- window offset k (1 = the window the probe was published into) is clean
+-- only once k >= ceil(max(mean, pre) / sample_window) + 1. Checking only
+-- mean lets a half-drained mix of fast probe requests and slow pre-probe
+-- stragglers look "drained" prematurely. Callers that do not pass
+-- sample_window keep the historical "offset >= 2" rule.
+local function probe_drained(mean, pre, sample_window, offset)
     if type(sample_window) ~= "number" or not (sample_window > 0) then
         return offset >= 2
     end
     if not _M.usable_rtt(mean) then
         return false
     end
-    local need = math_ceil(mean / sample_window) + 1
+    local drain_rtt = mean
+    if _M.usable_rtt(pre) and pre > drain_rtt then
+        drain_rtt = pre
+    end
+    local need = math_ceil(drain_rtt / sample_window) + 1
     if need < 2 then
         need = 2
     end
@@ -263,47 +305,93 @@ function _M.probe_step(state, m, cfg, overloaded)
         return nil
     end
     if interval <= 0 then
-        return restore_probe(state, restore, long_rtt)
+        return restore_probe(state, restore, long_rtt, m, cfg)
     end
     if m.window == nil then
         return nil
     end
-    local offset = m.window % interval
+    local probe_start = state.probe_start
+    local offset
+    if probe_start ~= nil then
+        offset = m.window - probe_start
+        -- Out-of-order window or skipped full cycle: restore without
+        -- learning from whatever window happened to land here.
+        if offset <= 0 or offset >= interval then
+            return restore_probe(state, restore, long_rtt, m, cfg)
+        end
+    else
+        -- Legacy state without probe_start (or unit-test fixtures): fall
+        -- back to modulo phase so reload from 0.2.1 stays compatible.
+        offset = m.window % interval
+        if offset == 0 then
+            return restore_probe(state, restore, long_rtt, m, cfg)
+        end
+    end
     -- The publish lands in the next window; that window is polluted by
     -- admissions taken at the old limit.
     if offset == 1 then
-        return hold_probe(state, restore)
-    end
-    -- offset 0 with a probe still open is a skipped cycle: restore,
-    -- do not learn from whatever window happened to land there.
-    if offset == 0 then
-        return restore_probe(state, restore, long_rtt)
+        return hold_probe(state, restore, probe_start)
     end
 
     local mean = m.mean_rtt
     if m.sample_count >= cfg.min_samples and not overloaded
         and _M.usable_rtt(mean)
-        and probe_drained(mean, cfg.sample_window, offset) then
-        return restore_probe(state, restore, probe_baseline(state, mean))
+        and probe_drained(mean, state.short_rtt, cfg.sample_window, offset) then
+        return restore_probe(state, restore, probe_baseline(state, mean), m, cfg)
     end
     -- Undrained, too few samples, or a weak overload: keep the reduced
     -- limit so a later window can be the clean sample. Give up at the
     -- cap and restore the previous baseline unchanged.
     if offset < PROBE_OFFSET_CAP then
-        return hold_probe(state, restore)
+        return hold_probe(state, restore, probe_start)
     end
-    return restore_probe(state, restore, long_rtt)
+    return restore_probe(state, restore, long_rtt, m, cfg)
+end
+
+-- Determine whether a scheduled probe is due on this window (modulo the
+-- per-limiter stagger offset) or deferred from an earlier unsteady window.
+function _M.probe_is_due(state, m, cfg)
+    local interval = cfg.probe_interval or 0
+    if interval <= 0 or m.window == nil then
+        return false
+    end
+    if state and state.probe_due then
+        return true
+    end
+    local phase = (cfg.probe_offset or (state and state.probe_offset) or 0) % interval
+    return (m.window - phase) % interval == 0
 end
 
 -- A probe starts only while latency is steady: its pre-probe reference
 -- is the smoothed short_rtt, which lags a sudden change (load onset, a
 -- capacity drop) and would let a queued probe pass as service time. A
--- moving window skips this probe; the next interval tries again.
-function _M.probe_start(next_state, m, cfg, overloaded)
+-- moving or overloaded window marks probe_due so the next steady
+-- saturated window retries without waiting another full probe_interval.
+-- Carry post-probe refill cooldown across windows until m.window passes it.
+function _M.active_cooldown(state, m)
+    local pc = state and state.probe_cooldown
+    if pc ~= nil and m and m.window ~= nil and m.window < pc then
+        return pc
+    end
+    return nil
+end
+
+function _M.probe_start(next_state, m, cfg, overloaded, state)
+    next_state.probe_cooldown = _M.active_cooldown(state, m)
     local interval = cfg.probe_interval or 0
-    if not overloaded and interval > 0 and m.window ~= nil
-        and m.window % interval == 0
-        and m.rejected_count > 0 and next_state.long_rtt ~= nil
+    if interval <= 0 or m.window == nil then
+        next_state.probe_due = nil
+        return next_state
+    end
+    if m.rejected_count == 0 then
+        -- App-limited window already updated long_rtt directly.
+        next_state.probe_due = nil
+        return next_state
+    end
+    if not _M.probe_is_due(state, m, cfg) then
+        return next_state
+    end
+    if not overloaded and next_state.long_rtt ~= nil
         and _M.usable_rtt(m.mean_rtt) and _M.usable_rtt(next_state.short_rtt)
         and same_rtt(m.mean_rtt, next_state.short_rtt) then
         -- Cut below capacity, not just below the limit: at saturation
@@ -315,18 +403,24 @@ function _M.probe_start(next_state, m, cfg, overloaded)
         -- uncongested RTT instead of re-measuring the same queue.
         local queue = math.min(1, next_state.long_rtt / next_state.short_rtt)
         next_state.probe_restore = next_state.limit
+        next_state.probe_start = m.window
+        next_state.probe_due = nil
         next_state.limit = math.max(cfg.min_limit,
             next_state.limit * cfg.probe_fraction * queue)
+    elseif next_state.long_rtt ~= nil then
+        -- Defer to the next steady saturated window rather than waiting
+        -- an entire probe_interval.
+        next_state.probe_due = true
     end
     return next_state
 end
 
 -- Repair a state table that failed validate_state (or wraps a limit whose
 -- policy shrank across a reload) into one validate_state accepts: clamp
--- limit into [min_limit, max_limit] (falling back to cfg.initial_limit
--- when non-numeric/non-finite), and drop long_rtt/short_rtt when invalid
--- rather than inventing a value. Returns the repaired state and whether
--- anything was actually changed.
+-- limit (and probe_restore) into [min_limit, max_limit] (falling back to
+-- cfg.initial_limit / nil when non-numeric/non-finite), and drop
+-- long_rtt/short_rtt when invalid rather than inventing a value. Returns
+-- the repaired state and whether anything was actually changed.
 function _M.repair_state(state, cfg)
     local repaired = false
 
@@ -357,14 +451,40 @@ function _M.repair_state(state, cfg)
     end
 
     local pr = state.probe_restore
-    if pr ~= nil and (type(pr) ~= "number" or not _M.is_finite(pr)
-        or pr < cfg.min_limit or pr > cfg.max_limit) then
-        pr = nil
+    if pr ~= nil then
+        if type(pr) ~= "number" or not _M.is_finite(pr) then
+            pr = nil
+            repaired = true
+        elseif pr < cfg.min_limit then
+            pr = cfg.min_limit
+            repaired = true
+        elseif pr > cfg.max_limit then
+            pr = cfg.max_limit
+            repaired = true
+        end
+    end
+
+    local ps = state.probe_start
+    if ps ~= nil and (pr == nil or not is_count(ps)) then
+        ps = nil
+        repaired = true
+    end
+
+    local pd = state.probe_due
+    if pd ~= nil and type(pd) ~= "boolean" then
+        pd = nil
+        repaired = true
+    end
+
+    local pc = state.probe_cooldown
+    if pc ~= nil and not is_count(pc) then
+        pc = nil
         repaired = true
     end
 
     return { limit = limit, long_rtt = long_rtt, short_rtt = short_rtt,
-        probe_restore = pr }, repaired
+        probe_restore = pr, probe_start = ps, probe_due = pd,
+        probe_cooldown = pc }, repaired
 end
 
 -- safe_update(algorithm, state, measurement, cfg) -> next_state | nil, err

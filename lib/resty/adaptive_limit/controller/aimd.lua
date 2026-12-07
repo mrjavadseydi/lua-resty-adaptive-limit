@@ -34,6 +34,11 @@ function _M.update(state, m, cfg)
     end
 
     if sc < cfg.min_samples and not strong_overload then
+        local due = state.probe_due
+        if not due and m.rejected_count > 0 and common.usable_rtt(state.long_rtt)
+            and common.probe_is_due(state, m, cfg) then
+            due = true
+        end
         return {
             limit = limit,
             long_rtt = common.usable_rtt(state.long_rtt) and state.long_rtt
@@ -41,6 +46,8 @@ function _M.update(state, m, cfg)
             short_rtt = common.usable_rtt(state.short_rtt) and state.short_rtt
                 or nil,
             gradient = state.gradient,
+            probe_due = due,
+            probe_cooldown = common.active_cooldown(state, m),
             held = true,
         }
     end
@@ -78,7 +85,7 @@ function _M.update(state, m, cfg)
         short_rtt = short_rtt,
         gradient = congested and 0 or 1,
         held = false,
-    }, m, cfg, overloaded)
+    }, m, cfg, overloaded, state)
 end
 
 return _M

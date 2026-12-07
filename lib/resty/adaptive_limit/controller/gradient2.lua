@@ -32,7 +32,7 @@
 --             -- overload_failure_ratio. Under saturation the baseline
 --             -- is re-measured by the periodic probe instead.
 --   grad    = clamp(rtt_tolerance * long' / short', min_gradient, 1.0)
---   head    = rejected_count > 0
+--   head    = (rejected_count > 0 and grad >= 1.0 and not backoff)
 --             and clamp(sqrt(limit), headroom_min, headroom_max) or 0
 --   cand    = limit * grad + head
 --   cand    = min(cand, limit * overload_backoff)   -- on overload windows
@@ -72,6 +72,11 @@ function _M.update(state, m, cfg)
     end
 
     if sc < cfg.min_samples and not backoff then
+        local due = state.probe_due
+        if not due and m.rejected_count > 0 and common.usable_rtt(state.long_rtt)
+            and common.probe_is_due(state, m, cfg) then
+            due = true
+        end
         return {
             limit = limit,
             long_rtt = common.usable_rtt(state.long_rtt) and state.long_rtt
@@ -79,6 +84,8 @@ function _M.update(state, m, cfg)
             short_rtt = common.usable_rtt(state.short_rtt) and state.short_rtt
                 or nil,
             gradient = state.gradient,
+            probe_due = due,
+            probe_cooldown = common.active_cooldown(state, m),
             held = true,
         }
     end
@@ -93,23 +100,33 @@ function _M.update(state, m, cfg)
     -- already the bottleneck still learns a healthy backend.
     local short_rtt, long_rtt = common.observe_rtt(state, m, cfg, overloaded)
 
+    -- Compute a fresh latency gradient only when this window has enough
+    -- latency samples. On failure-only backoff windows (sc < min_samples),
+    -- do NOT reuse a stale gradient from a previous window: eff_gradient
+    -- stays 1.0 so only overload_backoff applies.
     local gradient = state.gradient
+    local eff_gradient = 1.0
     if sc >= cfg.min_samples then
         gradient = 1.0
         if common.usable_rtt(long_rtt) and common.usable_rtt(short_rtt) then
             gradient = clamp(cfg.rtt_tolerance * long_rtt / short_rtt,
                              cfg.min_gradient, 1.0)
         end
+        eff_gradient = gradient
     end
 
-    -- Rejections prove offered demand reached the current cap. Without one,
-    -- suppress positive headroom so low-concurrency traffic cannot drift the
-    -- learned limit to max_limit; latency and overload can still reduce it.
+    -- Rejections prove offered demand reached the current cap. Suppress
+    -- positive headroom when demand did not reach the cap, while latency
+    -- is already congested (eff_gradient < 1.0), or on explicit backoff:
+    -- adding sqrt(limit) when gradient < 1 creates a fixed point at
+    -- L = 1 / (1 - gradient)^2 (L = 4 at min_gradient = 0.5) that prevents
+    -- small pools from shedding and can even grow limits below 4 under
+    -- extreme queueing.
     local headroom = 0
-    if m.rejected_count > 0 then
+    if m.rejected_count > 0 and eff_gradient >= 1.0 and not backoff then
         headroom = clamp(math_sqrt(limit), cfg.headroom_min, cfg.headroom_max)
     end
-    local candidate = limit * (gradient or 1.0) + headroom
+    local candidate = limit * eff_gradient + headroom
 
     if backoff then
         candidate = math_min(candidate, limit * cfg.overload_backoff)
@@ -124,7 +141,7 @@ function _M.update(state, m, cfg)
         short_rtt = short_rtt,
         gradient = gradient,
         held = false,
-    }, m, cfg, overloaded)
+    }, m, cfg, overloaded, state)
 end
 
 return _M

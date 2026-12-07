@@ -55,7 +55,7 @@ if not (ngx and ngx.__is_test_stub) then
             return stub._worker_count or 1
         end,
         pid = function()
-            return 4242
+            return stub._worker_pid or 4242
         end,
     }
 
@@ -157,8 +157,10 @@ function ngx.reset()
     ngx._now = 1000.0
     ngx._start_time = 999.98
     ngx._internal = false
+    ngx.is_subrequest = false
     ngx._worker_id = 0
     ngx._worker_count = 1
+    ngx._worker_pid = 4242
     ngx.status = 200
     ngx._last_exit = nil
     ngx._tick_cb = nil

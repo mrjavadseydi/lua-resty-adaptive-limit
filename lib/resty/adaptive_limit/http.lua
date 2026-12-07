@@ -7,6 +7,9 @@ local errors = require("resty.adaptive_limit.errors")
 local ngx = ngx
 local ngx_exit = ngx.exit
 local tostring = tostring
+local math_random = math.random
+local math_floor = math.floor
+local math_ceil = math.ceil
 
 local _M = {}
 
@@ -21,7 +24,19 @@ function _M.reject(cfg, err)
     -- ngx.header is per-request: it must be read at call time, never
     -- cached at module load
     if err == errors.REJECTED then
-        ngx.header["Retry-After"] = tostring(cfg.retry_after)
+        local jitter = cfg.retry_after_jitter
+        if jitter and jitter > 0 and cfg.retry_after > 0 then
+            local ra = cfg.retry_after
+            local lo = math_floor(ra * (1 - jitter))
+            if lo < 0 then
+                lo = 0
+            end
+            local hi = math_ceil(ra * (1 + jitter))
+            ngx.header["Retry-After"] = tostring(math_random(lo, hi))
+        else
+            ngx.header["Retry-After"] = cfg.retry_after_header
+                or tostring(cfg.retry_after)
+        end
         ngx_exit(cfg.rejection_status)
         return
     end

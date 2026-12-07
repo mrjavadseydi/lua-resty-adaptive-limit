@@ -150,3 +150,33 @@ GET /work
 bad_latency=true
 --- no_error_log
 [error]
+
+=== TEST 5: idle-then-burst does not falsely trigger controller_stalled
+--- http_config
+lua_package_path '/work/lib/?.lua;;';
+lua_shared_dict adaptive_limit 1m;
+init_worker_by_lua_block {
+    local adaptive = require("resty.adaptive_limit")
+    PAY = assert(adaptive.new({ name = "pay", shared_dict = "adaptive_limit",
+        initial_limit = 1, min_limit = 1, max_limit = 1,
+        stale_threshold = 1 }))
+    assert(adaptive.start())
+}
+--- config
+location /idle_burst {
+    content_by_lua_block {
+        assert(PAY:try_acquire())
+        assert(PAY:release(0.005, "success"))
+        ngx.sleep(1.3) -- idle longer than stale_threshold = 1s
+        assert(PAY:try_acquire()) -- pool now full, burst just started
+        local s = PAY:state()
+        assert(PAY:release(0.005, "success"))
+        ngx.say("stalled=", tostring(s.controller_stalled))
+    }
+}
+--- request
+GET /idle_burst
+--- response_body
+stalled=false
+--- no_error_log
+[error]

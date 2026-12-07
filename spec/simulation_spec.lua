@@ -109,6 +109,9 @@ function sim:step()
         long_rtt = self.long_rtt,
         short_rtt = self.short_rtt,
         probe_restore = self.probe_restore,
+        probe_start = self.probe_start,
+        probe_due = self.probe_due,
+        probe_cooldown = self.probe_cooldown,
     }
     local next_state = assert(common.safe_update(self.alg, state, m, self.cfg),
         "simulation produced an invalid controller update")
@@ -116,6 +119,9 @@ function sim:step()
     self.long_rtt = next_state.long_rtt
     self.short_rtt = next_state.short_rtt
     self.probe_restore = next_state.probe_restore
+    self.probe_start = next_state.probe_start
+    self.probe_due = next_state.probe_due
+    self.probe_cooldown = next_state.probe_cooldown
     self.limit = math.floor(next_state.limit)
     -- assertions look at the limit the controller is steering, not at
     -- the two-window probe dips (unit-tested in gradient2_spec)
@@ -417,5 +423,137 @@ describe("simulation: AIMD comparison on scenario B", function()
         s:run(35)
         assert.True(s:rtt(s.eff) <= s.base * 3,
             "AIMD failed to shed below the knee: " .. s.eff)
+    end)
+end)
+
+describe("simulation L: small-capacity backend (capacity < 4)", function()
+    -- Previously, adding sqrt(limit) headroom even when gradient < 1.0
+    -- created a fixed point at L = 1 / (1 - min_gradient)^2 = 4, making
+    -- latency-only shedding below 4 impossible. With capacity = 1 and
+    -- rtt_tolerance = 2.0, equilibrium is at ~2 — strictly below the old
+    -- L = 4 floor.
+    it("gradient2 sheds below 4 and stabilizes near capacity 1 without failures", function()
+        local s = sim.new({ algorithm = g2, capacity = 1, demand = 50,
+            initial_limit = 10, no_timeouts = true, curve = "little",
+            seed = 151 })
+        s.cfg.min_samples = 10
+        s:run(150)
+        for i = #s.history - 29, #s.history do
+            assert.True(s.history[i] <= 3,
+                "window " .. i .. " limit stuck high at " .. s.history[i])
+        end
+        -- Must have shed strictly below the old L = 4 fixed-point floor
+        local min_seen = 999
+        for i = #s.history - 59, #s.history do
+            if s.history[i] < min_seen then min_seen = s.history[i] end
+        end
+        assert.True(min_seen <= 2, "never shed below old L=4 floor: min=" .. min_seen)
+    end)
+end)
+
+describe("simulation M: discrete-event FIFO queue with cross-window drain carryover", function()
+    -- Models individual requests with real admission/completion timestamps
+    -- across windows and slow service time (base_rtt = 1.5s > sample_window = 1.0s),
+    -- exercising probe_drained multi-window drain waiting under saturation.
+    it("maintains bounded queueing and never normalizes queued RTT across multi-window drains", function()
+        local cfg = sim_cfg()
+        cfg.sample_window = 1.0
+        cfg.min_samples = 5
+        cfg.probe_interval = 15
+        cfg.probe_fraction = 0.5
+        cfg.max_limit = 500
+
+        local capacity = 20          -- 20 concurrent workers on backend
+        local service_time = 1.5     -- 1.5s service time (> 1.0s sample_window!)
+        local arrival_rate = 40      -- 40 req/s offered demand (> capacity/service_time = 13.3/s)
+
+        local state = { limit = 15.0 }
+        local server_free = {}       -- min-heap/array of when each backend slot becomes free
+        for i = 1, capacity do server_free[i] = 0 end
+        local inflight = {}          -- completion times of currently admitted requests
+        local history = {}
+
+        for win = 1, 90 do
+            local t_start = (win - 1) * cfg.sample_window
+            local t_end = win * cfg.sample_window
+            local limit_int = math.max(1, math.floor(state.limit))
+
+            local samples, rtt_sum, rejected = 0, 0, 0
+            -- Step arrivals in 40 sub-steps across the 1s window
+            for step = 1, arrival_rate do
+                local t = t_start + (step - 0.5) / arrival_rate
+                -- Retire completed requests first
+                local keep = {}
+                for j = 1, #inflight do
+                    local req = inflight[j]
+                    if req.done <= t then
+                        samples = samples + 1
+                        rtt_sum = rtt_sum + (req.done - req.start)
+                    else
+                        keep[#keep + 1] = req
+                    end
+                end
+                inflight = keep
+
+                if #inflight < limit_int then
+                    -- Assign to earliest available backend worker (FIFO queue)
+                    local best_idx, best_t = 1, server_free[1]
+                    for k = 2, capacity do
+                        if server_free[k] < best_t then
+                            best_idx, best_t = k, server_free[k]
+                        end
+                    end
+                    local start_exec = math.max(t, best_t)
+                    local done = start_exec + service_time
+                    server_free[best_idx] = done
+                    inflight[#inflight + 1] = { start = t, done = done }
+                else
+                    rejected = rejected + 1
+                end
+            end
+            -- Retire any requests finishing before t_end
+            local keep = {}
+            for j = 1, #inflight do
+                local req = inflight[j]
+                if req.done <= t_end then
+                    samples = samples + 1
+                    rtt_sum = rtt_sum + (req.done - req.start)
+                else
+                    keep[#keep + 1] = req
+                end
+            end
+            inflight = keep
+
+            local m = {
+                sample_count = samples,
+                mean_rtt = samples > 0 and (rtt_sum / samples) or 0,
+                completions = samples,
+                rejected_count = rejected,
+                window = win,
+            }
+            local ns = assert(common.safe_update(g2, state, m, cfg))
+            state = {
+                limit = ns.limit,
+                long_rtt = ns.long_rtt,
+                short_rtt = ns.short_rtt,
+                gradient = ns.gradient,
+                probe_restore = ns.probe_restore,
+                probe_start = ns.probe_start,
+                probe_due = ns.probe_due,
+                probe_cooldown = ns.probe_cooldown,
+            }
+            history[win] = math.floor(ns.probe_restore or ns.limit)
+        end
+
+        -- Over the final 30 windows, limit stays bounded near capacity (never ratchets)
+        -- and baseline stays close to the true 1.5s service time
+        for i = 61, 90 do
+            assert.True(history[i] <= 65,
+                "discrete-event queue ratcheted at window " .. i .. ": limit=" .. history[i])
+            assert.True(history[i] >= 12,
+                "discrete-event queue collapsed at window " .. i .. ": limit=" .. history[i])
+        end
+        assert.True(state.long_rtt ~= nil and state.long_rtt <= service_time * 1.25,
+            "baseline normalized multi-window queue: " .. tostring(state.long_rtt))
     end)
 end)

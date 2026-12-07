@@ -163,10 +163,11 @@ configuration, an unknown shared dict, or a duplicate name in this worker.
 Validates everything once; nothing on the request path ever parses
 configuration.
 
-### `limiter:try_acquire() -> true | nil, err`
+### `limiter:try_acquire(priority) -> true | nil, err`
 
 *Allowed contexts:* any request phase (`access_by_lua`, `content_by_lua`).
-*Yields:* no. *Cost:* 1 dict read + 1 atomic incr (+1 incr on rejection).
+*Yields:* no. *Cost:* 1 dict read (or 0 when `limit_cache_ttl > 0`) + 1 atomic incr (+1 incr on rejection).
+Optional `priority` selects a fractional threshold from `priority_thresholds` (shedding lower-priority traffic earlier to preserve headroom for critical requests).
 
 Returns `true` (a slot is held — you **must** `release` exactly once) or
 `nil, err`:
@@ -202,7 +203,9 @@ hidden.
 
 *Allowed contexts:* `access_by_lua` (or the first serving phase).
 *Yields:* no. `options.bypass = true` admits nothing and tracks nothing
-(streaming endpoints, health checks).
+(streaming endpoints, health checks). `options.priority` forwards a
+priority class to `try_acquire(priority)` when `priority_thresholds` is
+configured.
 
 Returns `true`, or `nil, "rejected"`, or `nil, err` for limiter-internal
 failures — under `fail_open` (default) an internal failure admits the
@@ -214,9 +217,10 @@ request **without holding a slot** (so `log()` releases nothing);
 Internal re-entries — subrequests, `error_page` targets, `ngx.exec`
 targets — **bypass admission by default**: subrequests never get a log
 phase and exec chains run their log phase only at the final location, so
-admitting there would leak a slot per request. Locations that are only
-reached through `ngx.exec`/X-Accel-Redirect should own the limiter with
-`allow_internal = true`.
+admitting there would leak a slot per request. Subrequests (`ngx.is_subrequest`)
+always bypass admission even when `allow_internal = true`. Locations that
+are only reached through `ngx.exec`/X-Accel-Redirect should own the
+limiter with `allow_internal = true`.
 
 **Important lifecycle rule:** *the location that admits must be the location whose log phase runs.*
 When an admitting location redirects internally (e.g. `ngx.exec` or `error_page 502 = /fallback`), nginx executes only the final location's log phase and resets `ngx.ctx`. If an admitting location uses `error_page` redirect, the fallback location must explicitly release the slot using `limiter:release(nil, outcome)` to prevent leaking concurrency slots. (All of this behavior is pinned by tests; see `t/lifecycle.t`.)
@@ -230,11 +234,13 @@ extensions in the same location. If the location crashed after admission,
 the log phase still runs and the slot is still released.
 
 Latency source (`latency_source`): `request_time` (default,
-`ngx.now() - ngx.req.start_time()`), `upstream_response_time` (parsed
-explicitly — upstream retries produce compound values like
-`"0.005, 0.010"`; redirects across upstream groups also introduce colons.
-The parser validates every token and applies `upstream_time_choice`
-`last`/`max`/`sum`), or `manual` (low-level `release` only).
+`ngx.now() - ngx.req.start_time()`), `upstream_response_time`,
+`upstream_header_time` (TTFB from upstream — isolates backend compute +
+queueing from large response body transfers), or `manual` (low-level
+`release` only). Upstream timing variables are parsed explicitly without
+LuaJIT NYI `gmatch` — retries produce compound values like `"0.005, 0.010"`;
+redirects across upstream groups also introduce colons. The parser
+validates every token and applies `upstream_time_choice` `last`/`max`/`sum`.
 
 Outcome classification defaults: `499` → aborted, `503` → overload,
 `504` → timeout, `502` → connect_error, other 5xx → error (not a capacity
@@ -262,15 +268,18 @@ treat shedding as a per-client quota.
 *Yields:* no; performs a handful of shared-dict reads — **not** for the
 request path. Returns shared state (`limit`, `float_limit`, `inflight`,
 `short_rtt`, `long_rtt`, `gradient`, `probe_restore` (set only during a
-baseline probe), `last_window`, `last_update`, last
-closed window's raw accumulators — note: accumulators are deleted once
-processed, so `last_sample_count` is non-zero only during the grace window),
-worker-local counters (`admitted_total`, `rejected_total`, `controller_updates`,
-`controller_skips`, `internal_errors`, `counter_anomalies`, `timer_failures`),
-and diagnostics: `controller_stalled` (pool exhausted with no recent completions on any
-worker — the hung-backend scenario; backpressure still holds and this makes
-it visible),
-`workers_active`/`workers_expected` (heartbeat liveness),
+baseline probe), `probe_start`, `probe_active`, `last_window`, `last_update`,
+persisted summary of the last processed window: `last_sample_count`,
+`last_overload_count`, `last_rejected`, `last_mean_rtt`),
+worker-local counters (`admitted_total`, `rejected_total`,
+`would_reject_total`, `dry_run`, `controller_updates`,
+`controller_skips`, `internal_errors`, `counter_anomalies`, `anomalies`
+(shallow copy), `timer_failures`),
+and diagnostics: `controller_stalled` (pool continuously full with no
+recent completions on any worker past `stale_threshold` — immune to
+idle-then-burst false positives),
+`workers_active`/`workers_expected`, `abrupt_worker_exits` (cumulative
+SIGKILL/crash respawns detected via PID tracking),
 `last_completion_age`, `shared_dict_capacity`/`shared_dict_free`.
 
 ### `adaptive.start(options) -> true | nil, err`
@@ -307,7 +316,7 @@ Explicit options override `profile`; profiles are only pre-tuned bundles
 |---|---|---|---|
 | `name` | string | required | `[a-z][a-z0-9_.-]{0,62}`; part of shared-dict keys |
 | `shared_dict` | string | required | name of a **dedicated** `lua_shared_dict` zone |
-| `algorithm` | string | `"gradient2"` | `"gradient2"` \| `"aimd"` |
+| `algorithm` | string \| table | `"gradient2"` | `"gradient2"` \| `"aimd"` \| custom `{ name = ..., update = fn }` |
 | `profile` | string | `"balanced"` | `conservative` sheds earlier/grows slower; `responsive` tolerates bursts, reacts fast |
 | `initial_limit` | integer | 50 | `[min_limit, max_limit]`; cold-start value |
 | `min_limit` / `max_limit` | integer | 1 / 2000 | `≥ 1`; hard clamps on every publication |
@@ -315,21 +324,27 @@ Explicit options override `profile`; profiles are only pre-tuned bundles
 | `aggregation_grace` | number | 0.35 | seconds; wait after window close before processing (late flushes) |
 | `min_samples` | integer | 20 | minimum usable latency samples for an RTT update |
 | `failure_mode` | string | `"fail_open"` | lifecycle behavior on limiter-internal failures |
+| `dry_run` | boolean | false | shadow mode: tracks inflight, learns limits, counts `would_reject_total`, never sheds |
+| `priority_thresholds` | table | nil | optional `{ [priority] = fraction }` in `(0, 1]` for priority-aware shedding |
+| `limit_cache_ttl` | number | 0 | seconds; `> 0` caches `limit` worker-locally to cut shdict lock contention |
+| `rtt_aggregation` | string | `"mean"` | `"mean"` \| `"geometric_mean"` (outlier-resistant via additive log-latency sum) |
 | `rtt_tolerance` | number | 2.0 | `> 1`; tolerated short/long RTT ratio before shedding |
 | `min_gradient` | number | 0.5 | `(0, 1)`; floor on per-window decrease |
 | `smoothing` | number | 0.5 | `(0, 1]`; limit EWMA factor |
-| `headroom_min`/`headroom_max` | number | 1 / 50 | bounds of the `sqrt(limit)` growth pressure |
+| `headroom_min`/`headroom_max` | number | 1 / 50 | bounds of the `sqrt(limit)` growth pressure (suppressed while congested) |
 | `baseline_alpha` | number | 0.05 | `(0, 1)`; baseline EWMA speed on app-limited windows (slow by design) |
 | `sample_alpha` | number | 0.5 | `(0, 1]`; observed-RTT EWMA speed |
 | `overload_min_samples` | integer | 20 | minimum completed outcomes before explicit-signal backoff may trigger |
 | `overload_failure_ratio` | number | 0.10 | `(0, 1]`; strong-signal/completion ratio that triggers backoff and freezes the baseline |
 | `overload_backoff` | number | 0.80 | `(0, 1)`; multiplicative backoff |
 | `probe_interval` | integer | 30 | windows between baseline probes under saturation (`>= 3`; `0` disables) |
-| `probe_fraction` | number | 0.5 | `(0, 1)`; limit published during the two probe windows |
-| `latency_source` | string | `"request_time"` | \| `upstream_response_time` \| `manual` |
+| `probe_fraction` | number | 0.5 | `(0, 1)`; limit published during the baseline probe |
+| `probe_stagger` | boolean | true | stagger probe phases per limiter/node to avoid fleet-wide probe herds |
+| `latency_source` | string | `"request_time"` | \| `upstream_response_time` \| `upstream_header_time` \| `manual` |
 | `upstream_time_choice` | string | `"last"` | `last` \| `max` \| `sum` for multi-attempt upstream timings |
-| `allow_internal` | boolean | false | admit on `ngx.req.is_internal()` (exec-fronted locations) |
+| `allow_internal` | boolean | false | admit on `ngx.req.is_internal()` (exec-fronted locations; subrequests still bypass) |
 | `rejection_status` / `retry_after` | number | 503 / 1 | used only by `enforce()` |
+| `retry_after_jitter` | number | 0 | `[0, 1]`; optional random jitter fraction on `Retry-After` to avoid retry storms |
 | `stale_threshold` | number | 30 | seconds without completions before `controller_stalled` |
 | `on_update` | function | nil | `function(snapshot)` after each controller publication (control path; must not yield) |
 | `on_anomaly` | function | nil | `function(kind, detail)` on anomalies/internal errors |
@@ -397,8 +412,13 @@ operator `flush_all`, another module writing into a shared zone) follow
 * **Worker death (SIGKILL/segfault)**: nothing runs. The victim's held
   slots leak — the shared counter stays high, reducing capacity until an
   operator acts. An unsynchronized "repair" while live requests
-  modify the counter would corrupt it. It is surfaced (heartbeat expiry,
-  `controller_stalled`, inflight/throughput divergence) and the operator
+  modify the counter would corrupt it. Because nginx immediately respawns
+  the worker with the same `worker_id` (refreshing `hb:<worker_id>`), the
+  library tracks PID-scoped heartbeats and exit markers so the replacement
+  worker detects the unclean exit after `HB_TTL`, increments
+  `abrupt_worker_exits` in `state()`, fires `worker_crash_detected` via
+  `on_anomaly`, and emits an `ERR` log (alongside `controller_stalled` if
+  the pool saturates). The operator
   procedure is: quiesce or accept the shedding, then fully stop and start
   nginx. Do not reset only the `inflight` key from an admin snippet:
   surviving workers may hold local mirrors that a later exit would
@@ -506,7 +526,7 @@ make test-unit                          # busted specs (local busted if installe
 make test-unit SPEC=spec/gradient2_spec.lua
 make test-integration T=t/admission.t   # Test::Nginx (always Docker)
 make test                               # both
-make sim                                # deterministic controller simulations A–I
+make sim                                # deterministic controller simulations A–M
 make shell                              # a shell inside the harness image
 make bench / make resilience / SOAK_SECONDS=600 make soak
 ```

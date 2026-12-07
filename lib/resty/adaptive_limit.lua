@@ -74,14 +74,15 @@ function _M.start(opts)
     end
 
     local order = runtime.order
+    local wid = ngx.worker and ngx.worker.id()
     for i = 1, #order do
         local limiter = order[i]
         local ok, err, detail = limiter:check_schema()
         if not ok then
+            runtime.started = false
             -- INVALID_STATE (foreign schema) is a hard error: silently
             -- re-initializing would discard a learned limit.
             if err == errors.INVALID_STATE then
-                runtime.started = false
                 return nil, "adaptive_limit: limiter \"" .. limiter.cfg.name ..
                     "\": " .. (detail or
                     "incompatible shared state schema (expected version " ..
@@ -104,11 +105,11 @@ function _M.start(opts)
             return nil, "adaptive_limit: limiter \"" .. limiter.cfg.name ..
                 "\": shared dict has no expire(); lua-resty-core is required"
         end
-        -- first heartbeat before the scheduler's first tick, so worker
-        -- liveness is correct from the moment start() returns
-        local wid = ngx.worker.id()
+        -- first heartbeat + PID registration before the scheduler's first
+        -- tick, so worker liveness and crash detection are active from the
+        -- moment start() returns
         if wid ~= nil then
-            limiter:heartbeat(wid)
+            limiter:register_worker(wid)
         end
         -- The scheduler assumes it ticks at least once per window and
         -- well within the heartbeat TTL. A slower cadence is legal (tests
@@ -128,6 +129,9 @@ function _M.start(opts)
     if not sok then
         runtime.started = false
         return nil, serr
+    end
+    for i = 1, #order do
+        order[i]._started = true
     end
     runtime.started = true
     return true

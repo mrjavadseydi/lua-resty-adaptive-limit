@@ -29,25 +29,36 @@ local ngx_WARN = ngx.WARN
 local ngx_shared = ngx.shared
 
 local floor = math.floor
+local math_log = math.log
+local math_exp = math.exp
+local math_max = math.max
+local math_min = math.min
+local string_byte = string.byte
+
+-- Half a millisecond: midpoint floor used only in geometric_mean mode when
+-- ngx.now()'s 1ms resolution records 0 for a completion in a window that
+-- also contains positive latencies (all-zero windows still report 0).
+local GEOM_ZERO_FLOOR = 0.0005
 
 -- Stats fields flushed into shared window accumulators, and their
 -- accumulator names. All flushed fields are monotonic: flush() writes
 -- deltas (current - flushed-marker) so a request racing the flush can
 -- only leave its increment for the next tick, never lose it.
 local FLUSH_FIELDS = {
-    "sample_count", "latency_sum", "overload", "timeout",
+    "sample_count", "latency_sum", "log_latency_sum", "overload", "timeout",
     "connect_error", "error", "aborted", "rejected_total", "completions",
 }
 local FIELD_TO_WINDOW = {
-    sample_count  = "c",
-    latency_sum   = "s",
-    overload      = "ovl",
-    timeout       = "tmo",
-    connect_error = "cer",
-    error         = "err",
-    aborted       = "abt",
-    rejected_total = "rej",
-    completions   = "cmp",
+    sample_count    = "c",
+    latency_sum     = "s",
+    log_latency_sum = "ls",
+    overload        = "ovl",
+    timeout         = "tmo",
+    connect_error   = "cer",
+    error           = "err",
+    aborted         = "abt",
+    rejected_total  = "rej",
+    completions     = "cmp",
 }
 
 -- Outcomes accepted by release(). "ignored" excludes the sample from
@@ -171,8 +182,9 @@ function _M.new(user_cfg)
             .. "\": " .. tostring(serr)
     end
 
-    local algorithm = require("resty.adaptive_limit.controller."
-        .. (cfg.algorithm == "aimd" and "aimd" or "gradient2"))
+    local algorithm = cfg.custom_algorithm
+        or require("resty.adaptive_limit.controller."
+            .. (cfg.algorithm == "aimd" and "aimd" or "gradient2"))
 
     if runtime.registry[cfg.name] then
         return nil, "adaptive_limit: duplicate limiter name \""
@@ -190,17 +202,36 @@ function _M.new(user_cfg)
         K_limit = st.K.limit,
         K_inflight = st.K.inflight,
 
+        -- per-limiter startup gate: set to true only after adaptive.start()
+        -- has validated schema and adopted shared state for this instance
+        _started = false,
+
+        -- hot-path feature flags (flattened scalars)
+        _dry_run = cfg.dry_run,
+        _priority_thresholds = cfg.priority_thresholds,
+        _limit_cache_ttl = cfg.limit_cache_ttl,
+        _use_geom = (cfg.rtt_aggregation == "geometric_mean"),
+        _cached_limit = nil,
+        _cached_limit_at = 0,
+
         -- worker-local inflight mirror (see top comment: exact without
         -- synchronization because no yield sits between the paired
         -- updates)
         _inflight = 0,
         _last_limit = nil,
 
+        -- worker PID lifecycle tracking (crash vs graceful reload)
+        _worker_id = nil,
+        _worker_pid = nil,
+        _watching_prev_pid = nil,
+        _started_at = nil,
+
         -- fixed-size worker-local statistics. Nothing here is ever
         -- indexed by request; no structure grows with traffic.
         stats = {
             sample_count = 0,
             latency_sum = 0,
+            log_latency_sum = 0,
             success = 0,
             timeout = 0,
             connect_error = 0,
@@ -210,6 +241,7 @@ function _M.new(user_cfg)
             completions = 0,
             admitted_total = 0,
             rejected_total = 0,
+            would_reject_total = 0,
             last_completion = nil,
         },
 
@@ -230,9 +262,9 @@ function _M.new(user_cfg)
         -- writes deltas against these into the shared window
         -- accumulators and advances them by exactly the written delta
         _flushed = {
-            sample_count = 0, latency_sum = 0, overload = 0, timeout = 0,
-            connect_error = 0, error = 0, aborted = 0, rejected_total = 0,
-            completions = 0,
+            sample_count = 0, latency_sum = 0, log_latency_sum = 0,
+            overload = 0, timeout = 0, connect_error = 0, error = 0,
+            aborted = 0, rejected_total = 0, completions = 0,
         },
     }
 
@@ -251,16 +283,29 @@ function _M:reseed_shared_state()
     end
     local limit = cfg.initial_limit
     if type(learned) == "number" and not non_finite(learned) then
-        limit = math.max(cfg.min_limit, math.min(cfg.max_limit, learned))
+        limit = math_max(cfg.min_limit, math_min(cfg.max_limit, learned))
     end
+    local now = ngx_now()
     -- Concurrent first workers must not overwrite a sibling's live state.
     local seeds = {
         { st.K.limit_f, limit },
         { st.K.inflight, 0 },
         { st.K.last_window, 0 },
-        { st.K.last_update, ngx_now() },
+        { st.K.last_update, now },
         { self.K_limit, floor(limit) },
     }
+    if cfg.probe_interval > 0 and cfg.probe_stagger then
+        -- Mix limiter name hash, PID, and boot millisecond so limiters on
+        -- one host and nodes across a fleet do not probe in lockstep.
+        local h = 2166136261
+        local name = cfg.name
+        for i = 1, #name do
+            h = ((h + string_byte(name, i)) * 16777619) % 2147483648
+        end
+        local pid = ngx.worker and ngx.worker.pid and ngx.worker.pid() or 0
+        local offset = (h + pid + floor(now * 1000)) % cfg.probe_interval
+        seeds[#seeds + 1] = { st.K.probe_offset, offset }
+    end
     for i = 1, #seeds do
         local ok, err = st.dict:safe_add(seeds[i][1], seeds[i][2])
         if not ok and err ~= "exists" then
@@ -268,6 +313,8 @@ function _M:reseed_shared_state()
         end
     end
     self._last_limit = limit
+    self._cached_limit = floor(limit)
+    self._cached_limit_at = now
     return true
 end
 
@@ -352,7 +399,7 @@ end
 -- the learned limit must survive. Returns the adopted limit.
 function _M:adopt_shared_state()
     local st = self.st
-    local cs, err = st:read_controller_state()
+    local cs = st:read_controller_state()
     if not cs then
         -- genuine dict error: let the caller surface it; the learned
         -- state is unknown, not absent
@@ -360,7 +407,7 @@ function _M:adopt_shared_state()
     end
     -- prefer the float controller state; fall back to the integer limit
     local adopted = cs.limit_f or cs.limit
-    if adopted == nil or type(adopted) ~= "number" or adopted ~= adopted then
+    if adopted == nil or type(adopted) ~= "number" or non_finite(adopted) then
         adopted = self.cfg.initial_limit
     end
     local clamped = adopted
@@ -378,7 +425,26 @@ function _M:adopt_shared_state()
         if ok then ok, werr = st.dict:safe_set(st.K.limit_f, clamped) end
         if not ok then return nil, werr or errors.INTERNAL_ERROR end
     end
+    -- If a reload lowered max_limit (or raised min_limit) mid-probe,
+    -- clamp probe_restore too so the next window does not fail validation
+    -- and strand the halved probe limit.
+    local pr = cs.probe_restore
+    if pr ~= nil then
+        if type(pr) ~= "number" or non_finite(pr) then
+            st.dict:delete(st.K.probe_restore)
+            st.dict:delete(st.K.probe_start)
+        else
+            local pr_clamped = math_max(self.cfg.min_limit,
+                math_min(self.cfg.max_limit, pr))
+            if pr_clamped ~= pr then
+                local ok, werr = st.dict:safe_set(st.K.probe_restore, pr_clamped)
+                if not ok then return nil, werr or errors.INTERNAL_ERROR end
+            end
+        end
+    end
     self._last_limit = clamped
+    self._cached_limit = floor(clamped)
+    self._cached_limit_at = ngx_now()
     return clamped
 end
 
@@ -387,45 +453,84 @@ end
 ------------------------------------------------------------------------
 
 --- Try to acquire one concurrency slot.
+-- Optional priority selects a threshold from cfg.priority_thresholds.
 -- Returns true, or nil + one of errors.REJECTED / errors.INTERNAL_ERROR /
 -- errors.NOT_STARTED / errors.INVALID_STATE.
-function _M:try_acquire()
-    if not runtime.started then
+function _M:try_acquire(priority)
+    if not runtime.started or not self._started then
         return nil, errors.NOT_STARTED
     end
 
     local dict = self.st.dict
-
-    local limit, err = dict:get(self.K_limit)
-    if limit == nil then
-        if err and err ~= "not found" then
-            return internal_error(self, "get(limit)", err)
+    local limit
+    local ttl = self._limit_cache_ttl
+    if ttl > 0 then
+        local cached = self._cached_limit
+        if cached ~= nil and (ngx_now() - self._cached_limit_at) < ttl then
+            limit = cached
         end
-        -- Critical key missing (eviction, flushed dict, or first boot).
-        -- Re-seed from this worker's last observed limit (fresh to within
-        -- one window) and surface the anomaly instead of admitting
-        -- unbounded.
-        count_anomaly(self, "limit_missing")
-        limit = self._last_limit or self.cfg.initial_limit
-        dict:safe_set(self.K_limit, limit)
-        rate_limited_log(self, "limit_missing", ngx_WARN,
-            "limit key missing; re-seeded from last observed value")
-    elseif type(limit) ~= "number" or limit ~= limit
-        or limit < self.cfg.min_limit or limit > self.cfg.max_limit then
-        -- Corrupted shared value (non-numeric, NaN, or outside the
-        -- configured policy — every legitimate publication is clamped
-        -- into [min_limit, max_limit], so +inf or 10^9 can only be a
-        -- foreign write): never trust it and never crash the request
-        -- comparing against it. Replace with the last observed limit
-        -- and surface.
-        count_anomaly(self, "limit_corrupted")
-        limit = self._last_limit or self.cfg.initial_limit
-        dict:safe_set(self.K_limit, limit)
-        rate_limited_log(self, "limit_corrupted", ngx_ERR,
-            "limit key corrupted (non-numeric or outside ",
-            "[min_limit, max_limit]); re-seeded")
     end
-    self._last_limit = limit
+
+    if limit == nil then
+        local err
+        limit, err = dict:get(self.K_limit)
+        if limit == nil then
+            if err and err ~= "not found" then
+                return internal_error(self, "get(limit)", err)
+            end
+            -- Critical key missing (eviction, flushed dict, or first boot).
+            -- Re-seed an integer limit from this worker's last observed
+            -- limit (fresh to within one window) and surface the anomaly
+            -- instead of admitting unbounded.
+            count_anomaly(self, "limit_missing")
+            local seed = self._last_limit or self.cfg.initial_limit
+            limit = floor(math_max(self.cfg.min_limit,
+                math_min(self.cfg.max_limit, seed)))
+            dict:safe_set(self.K_limit, limit)
+            rate_limited_log(self, "limit_missing", ngx_WARN,
+                "limit key missing; re-seeded from last observed value")
+        elseif type(limit) ~= "number" or limit ~= limit
+            or limit < self.cfg.min_limit or limit > self.cfg.max_limit then
+            -- Corrupted shared value (non-numeric, NaN, or outside the
+            -- configured policy — every legitimate publication is clamped
+            -- into [min_limit, max_limit], so +inf or 10^9 can only be a
+            -- foreign write): never trust it and never crash the request
+            -- comparing against it. Replace with the last observed limit
+            -- and surface.
+            count_anomaly(self, "limit_corrupted")
+            local seed = self._last_limit or self.cfg.initial_limit
+            limit = floor(math_max(self.cfg.min_limit,
+                math_min(self.cfg.max_limit, seed)))
+            dict:safe_set(self.K_limit, limit)
+            rate_limited_log(self, "limit_corrupted", ngx_ERR,
+                "limit key corrupted (non-numeric or outside ",
+                "[min_limit, max_limit]); re-seeded")
+        end
+        self._last_limit = limit
+        if ttl > 0 then
+            self._cached_limit = limit
+            self._cached_limit_at = ngx_now()
+        end
+    end
+
+    -- Priority-aware shedding threshold (O(1), zero extra dict ops):
+    -- lower-priority requests shed earlier while reserving headroom for
+    -- critical traffic.
+    local eff_limit = limit
+    local thresholds = self._priority_thresholds
+    if thresholds and priority ~= nil then
+        local frac = thresholds[priority]
+        if frac == nil then
+            count_anomaly(self, "bad_priority")
+            rate_limited_log(self, "bad_priority", ngx_WARN,
+                "unknown priority ", tostring(priority), "; using full limit")
+        elseif frac < 1 then
+            eff_limit = floor(limit * frac)
+            if eff_limit < 1 then
+                eff_limit = 1
+            end
+        end
+    end
 
     -- Admission linearization point (see top-of-file comment). No init
     -- value: a missing counter is lost admission state, never zero.
@@ -448,14 +553,30 @@ function _M:try_acquire()
     -- through that compensation; garbage negatives are unreachable
     -- because every write is an incr from a validated value.
 
-    if n <= limit then
+    if n <= eff_limit then
         self._inflight = self._inflight + 1
         self.stats.admitted_total = self.stats.admitted_total + 1
         -- Pool just filled. state() measures a hang from here, not from
         -- the first time it is scraped.
-        if n == limit and not self._full_since then
+        if n >= limit and not self._full_since then
             self._full_since = ngx_now()
         end
+        return true
+    end
+
+    if n >= limit and not self._full_since then
+        self._full_since = ngx_now()
+    end
+
+    -- Dry-run / shadow mode: keep the slot, count would_reject_total, and
+    -- feed rejected_total to the controller so the learned limit converges
+    -- as if enforcement were active — without shedding live requests.
+    if self._dry_run then
+        self._inflight = self._inflight + 1
+        local s = self.stats
+        s.admitted_total = s.admitted_total + 1
+        s.would_reject_total = s.would_reject_total + 1
+        s.rejected_total = s.rejected_total + 1
         return true
     end
 
@@ -505,7 +626,7 @@ end
 -- work: log() records the outcome only after this returns, so a yielding
 -- classifier cannot hold the slot (invariant 10).
 local function release_slot(self)
-    if not runtime.started then
+    if not runtime.started or not self._started then
         return nil, errors.NOT_STARTED
     end
 
@@ -544,7 +665,7 @@ local function release_slot(self)
     return true
 end
 
-local function record_observation(self, latency, outcome)
+local function record_observation(self, latency, outcome, now)
     -- The slot is already released. An outcome typo must not leak
     -- concurrency, so it is dropped and surfaced instead of refused.
     if outcome == nil then
@@ -575,6 +696,10 @@ local function record_observation(self, latency, outcome)
             if latency_n then
                 s.sample_count = s.sample_count + 1
                 s.latency_sum = s.latency_sum + latency_n
+                if self._use_geom then
+                    local v = latency_n > 0 and latency_n or GEOM_ZERO_FLOOR
+                    s.log_latency_sum = s.log_latency_sum + math_log(v)
+                end
             end
         end
         if outcome == "success" then
@@ -590,7 +715,7 @@ local function record_observation(self, latency, outcome)
         elseif outcome == "aborted" then
             s.aborted = s.aborted + 1
         end
-        s.last_completion = ngx_now()
+        s.last_completion = now or ngx_now()
     end
 
     return true
@@ -620,14 +745,33 @@ end
 -- keeps the math exact even if a future dict op were to yield.
 function _M:flush(now)
     local cfg = self.cfg
-    -- A flush that failed part-way keeps targeting the SAME window until
-    -- every field has landed: the fields of one completion must never be
-    -- split across two windows (c/s in N, cmp in N+1 fails validation in
-    -- both). A stale target past its grace is at worst lost, never
-    -- corrupting.
-    local win = self._flush_pending or floor(now / cfg.sample_window)
     local s = self.stats
     local flushed = self._flushed
+    local current_win = floor(now / cfg.sample_window)
+    -- A flush that failed part-way keeps targeting the SAME window until
+    -- every field has landed so one completion's fields are not split
+    -- across two windows. However, if a prolonged "no memory" outage
+    -- outlived the target window's grace period, dumping fresh traffic
+    -- into an already-closed window would waste shdict memory and lose
+    -- live observations — abandon the stale target and start clean on
+    -- the current window.
+    local pending = self._flush_pending
+    if pending ~= nil then
+        local expired_before = floor((now - cfg.aggregation_grace) / cfg.sample_window) - 1
+        if pending <= expired_before then
+            for i = 1, #FLUSH_FIELDS do
+                local f = FLUSH_FIELDS[i]
+                flushed[f] = s[f]
+            end
+            self._flush_pending = nil
+            count_anomaly(self, "stale_flush_dropped")
+            rate_limited_log(self, "stale_flush", ngx_WARN,
+                "abandoned stale pending flush for closed window ",
+                tostring(pending))
+            pending = nil
+        end
+    end
+    local win = pending or current_win
     local ttl = cfg.sample_window + cfg.aggregation_grace + 15
 
     for i = 1, #FLUSH_FIELDS do
@@ -694,7 +838,7 @@ local STATUS_OUTCOMES = {
     [504] = "timeout",
 }
 
-local function default_observation(self)
+local function default_observation(self, now)
     local status = ngx.status
     -- 499 is a client abort, not a capacity signal; 502/503/504 from the
     -- protected upstream are strong overload signals; other 5xx are
@@ -727,17 +871,23 @@ local function default_observation(self)
         return upstream_time.parse(ngx.var.upstream_response_time,
             self.cfg.upstream_time_choice), outcome
     end
+    if source == "upstream_header_time" then
+        return upstream_time.parse(ngx.var.upstream_header_time,
+            self.cfg.upstream_time_choice), outcome
+    end
     -- "request_time": full request duration; trade-offs in README
-    return ngx_now() - ngx.req.start_time(), outcome
+    return (now or ngx_now()) - ngx.req.start_time(), outcome
 end
 
 --- Request-lifecycle admission. Call from access_by_lua*.
 -- opts.bypass: admit nothing, track nothing (health checks, streams).
+-- opts.priority: optional traffic class key in cfg.priority_thresholds.
 -- Returns true, or nil + errors.REJECTED (caller chooses the response)
 -- or a limiter-internal error (masked to `true` under fail_open).
 function _M:access(opts)
     local ctx = ngx.ctx
-    if type(opts) == "table" and opts.bypass then
+    local has_opts = type(opts) == "table"
+    if has_opts and opts.bypass then
         if ctx[self._ctx_key] == nil then
             ctx[self._ctx_key] = 3
         end
@@ -750,26 +900,29 @@ function _M:access(opts)
         return true
     end
 
-    -- Internal re-entries (subrequests, error_page targets, ngx.exec
-    -- targets) share the parent request's admission by default: the log
-    -- phase never runs for subrequests and runs only once (for the final
-    -- location) in exec chains, so acquiring here too would leak a slot
-    -- per re-entry. All of this is verified empirically (see t/lifecycle.t
-    -- TEST 6/6b/10): ngx.ctx is reset by internal redirects (ngx.exec and
-    -- error_page), subrequests get no log phase, and $request_id changes at
-    -- every redirect — so there is no stable cross-ctx request identity.
+    -- Subrequests (ngx.location.capture) NEVER execute a log phase in
+    -- OpenResty, so admitting one would always leak a slot even when
+    -- allow_internal = true is enabled for ngx.exec-fronted locations.
+    if ngx.is_subrequest then
+        ctx[self._ctx_key] = 3
+        return true
+    end
+
+    -- Internal re-entries (error_page targets, ngx.exec targets) share
+    -- the parent request's admission by default: the log phase runs only
+    -- once (for the final location) in exec chains, so acquiring here too
+    -- would leak a slot per re-entry (verified in t/lifecycle.t TEST 6/6b/10).
     --
-    -- allow_internal = true re-enables admission for internal requests,
-    -- for limiters protecting locations that are ONLY reached through
-    -- ngx.exec / X-Accel-Redirect (whose log phase runs there). Under
-    -- that mode, subrequests into the location would acquire without a
-    -- matching log phase and leak — do not capture such locations.
+    -- allow_internal = true re-enables admission for internal requests on
+    -- locations reached ONLY through ngx.exec / X-Accel-Redirect (whose
+    -- log phase runs there).
     if not self.cfg.allow_internal and ngx.req.is_internal() then
         ctx[self._ctx_key] = 3
         return true
     end
 
-    local ok, err = self:try_acquire()
+    local priority = has_opts and opts.priority or nil
+    local ok, err = self:try_acquire(priority)
     if ok then
         ctx[self._ctx_key] = 1
         return true
@@ -820,8 +973,9 @@ function _M:log()
     if not ok then
         return nil, err
     end
-    local latency, outcome = default_observation(self)
-    return record_observation(self, latency, outcome)
+    local now = ngx_now()
+    local latency, outcome = default_observation(self, now)
+    return record_observation(self, latency, outcome, now)
 end
 
 --- Convenience rejection response (optional, outside the core).
@@ -853,12 +1007,45 @@ local MAX_WINDOWS_PER_TICK = 2
 
 local common_ctrl = require("resty.adaptive_limit.controller.common")
 
---- One scheduler tick for this limiter: heartbeat, stats flush,
--- controller work. Non-yielding throughout.
+--- One scheduler tick for this limiter: heartbeat, crash watch, stats
+-- flush, controller work. Non-yielding throughout.
 function _M:tick(now, worker_id)
+    local st = self.st
     -- heartbeat first: liveness stays visible even if the rest fails
     if worker_id ~= nil then
-        self.st:heartbeat(worker_id, now, HB_TTL)
+        st:heartbeat(worker_id, now, HB_TTL)
+    end
+    if self._worker_pid ~= nil then
+        st:pid_heartbeat(self._worker_pid, now, HB_TTL)
+    end
+    -- Detect abrupt death (SIGKILL/segfault) of the previous worker that
+    -- held this worker_id slot: graceful HUP reloads mark wshut/wclean
+    -- immediately when exiting; SIGKILL never does and whb:<prev_pid>
+    -- expires after HB_TTL.
+    local prev = self._watching_prev_pid
+    if prev ~= nil then
+        if st:pid_clean_or_exiting(prev) then
+            self._watching_prev_pid = nil
+        elseif self._started_at and (now - self._started_at) > HB_TTL
+            and not st:pid_alive(prev) then
+            self._watching_prev_pid = nil
+            st:record_abrupt_exit()
+            count_anomaly(self, "worker_crash_detected")
+            rate_limited_log(self, "worker_crash", ngx_ERR,
+                "previous worker pid ", tostring(prev),
+                " exited abruptly without exit_worker; inflight slots may have leaked")
+        end
+    end
+    -- Refresh optional worker-local limit cache on every tick so cached
+    -- admission never lags past flush_interval.
+    if self._limit_cache_ttl > 0 then
+        local lim = st.dict:get(self.K_limit)
+        if type(lim) == "number" and lim == lim
+            and lim >= self.cfg.min_limit and lim <= self.cfg.max_limit then
+            self._cached_limit = lim
+            self._cached_limit_at = now
+            self._last_limit = lim
+        end
     end
     self:flush(now)
     -- Publish this worker's newest completion time so the stuck
@@ -867,7 +1054,7 @@ function _M:tick(now, worker_id)
     -- a false stall). Monotonic max; once per tick, never per request.
     local lc = self.stats.last_completion
     if worker_id ~= nil and lc and lc ~= self._lc_published
-        and self.st:publish_last_completion(worker_id, lc) then
+        and st:publish_last_completion(worker_id, lc) then
         self._lc_published = lc
     end
     self:control(now)
@@ -878,6 +1065,36 @@ end
 function _M:heartbeat(worker_id)
     if worker_id ~= nil then
         self.st:heartbeat(worker_id, ngx_now(), HB_TTL)
+    end
+end
+
+--- Register this worker's heartbeat and PID slot on startup, watching
+-- any displaced PID so abrupt SIGKILL/segfault respawns are surfaced.
+function _M:register_worker(worker_id)
+    local now = ngx_now()
+    local st = self.st
+    self._worker_id = worker_id
+    self._started_at = now
+    st:heartbeat(worker_id, now, HB_TTL)
+    local pid = ngx.worker and ngx.worker.pid and ngx.worker.pid()
+    if pid ~= nil then
+        local prev = st:get_worker_pid(worker_id)
+        if prev ~= nil and prev ~= pid then
+            self._watching_prev_pid = prev
+        end
+        self._worker_pid = pid
+        st:set_worker_pid(worker_id, pid)
+        st:pid_heartbeat(pid, now, HB_TTL)
+    end
+end
+
+--- Called from the scheduler when nginx signals graceful worker exit
+-- (premature timer callback). Marks this PID as exiting so a newly
+-- forked HUP replacement worker does not misclassify a slow drain as
+-- an abrupt crash.
+function _M:on_worker_exiting()
+    if self._worker_pid ~= nil then
+        self.st:mark_pid_exiting(self._worker_pid)
     end
 end
 
@@ -901,6 +1118,28 @@ function _M:control(now)
     local last = tonumber(cs.last_window) or 0
     local n_ready = floor((now - cfg.aggregation_grace) / sw) - 1
     if n_ready <= last then
+        -- Guard against large backward NTP wall-clock steps: without
+        -- this, n_ready <= last would freeze controller updates for the
+        -- entire duration of the backward jump.
+        local jump_threshold = math_max(60, floor(60 / sw))
+        if last > 0 and (last - n_ready) > jump_threshold then
+            self._controller_seq = (self._controller_seq or 0) + 1
+            local owner = tostring(ngx.worker and ngx.worker.pid() or 0)
+                .. ":jump:" .. tostring(self._controller_seq)
+            if st:try_controller_lease(owner, LEASE_TTL) then
+                local cur_last = tonumber(st.dict:get(st.K.last_window)) or 0
+                if (cur_last - n_ready) > jump_threshold then
+                    local reset_to = math_max(0, n_ready - 1)
+                    st.dict:safe_set(st.K.last_window, reset_to)
+                    count_anomaly(self, "clock_jump_back")
+                    rate_limited_log(self, "clock_jump", ngx_WARN,
+                        "wall clock jumped backwards (",
+                        tostring(cur_last - n_ready),
+                        " windows); reset last_window to ", tostring(reset_to))
+                end
+                st:release_controller_lease(owner)
+            end
+        end
         return
     end
 
@@ -960,9 +1199,21 @@ local function control_window(self, n, now, owner)
         return false
     end
 
+    local mean_rtt = 0
+    if acc.c > 0 then
+        if self._use_geom then
+            -- If every sample in the window was quantized to 0, report 0
+            -- (matching mean mode so usable_rtt rejects it); otherwise
+            -- compute the outlier-resistant geometric mean exp(sum(log)/c).
+            mean_rtt = acc.s > 0 and math_exp(acc.ls / acc.c) or 0
+        else
+            mean_rtt = acc.s / acc.c
+        end
+    end
+
     local measurement = {
         sample_count = acc.c,
-        mean_rtt = acc.c > 0 and acc.s / acc.c or 0,
+        mean_rtt = mean_rtt,
         overload_count = acc.ovl,
         timeout_count = acc.tmo,
         connect_error_count = acc.cer,
@@ -978,6 +1229,10 @@ local function control_window(self, n, now, owner)
         long_rtt = cs.long_rtt,
         short_rtt = cs.short_rtt,
         probe_restore = cs.probe_restore,
+        probe_start = cs.probe_start,
+        probe_offset = cs.probe_offset,
+        probe_due = (cs.probe_due == 1 or cs.probe_due == true) or nil,
+        probe_cooldown = cs.probe_cooldown,
     }
 
     local next_state, uerr = common_ctrl.safe_update(self.algorithm,
@@ -1008,6 +1263,9 @@ local function control_window(self, n, now, owner)
             long_rtt = repaired_state.long_rtt,
             short_rtt = repaired_state.short_rtt,
             probe_restore = repaired_state.probe_restore,
+            probe_start = repaired_state.probe_start,
+            probe_due = repaired_state.probe_due,
+            probe_cooldown = repaired_state.probe_cooldown,
             gradient = nil,
         }
     elseif next_state.held then
@@ -1021,9 +1279,17 @@ local function control_window(self, n, now, owner)
         self.controller_skips = (self.controller_skips or 0) + 1
         return false
     end
+    local summary = {
+        samples = acc.c,
+        overloads = acc.ovl + acc.tmo + acc.cer,
+        rejected = acc.rej,
+        mean_rtt = acc.c > 0 and mean_rtt or nil,
+    }
     local pok, perr = st:publish_controller_state(next_state.limit,
         next_state.long_rtt, next_state.short_rtt, next_state.gradient,
-        next_state.probe_restore, n, now)
+        next_state.probe_restore, n, now,
+        next_state.probe_start, next_state.probe_due, summary,
+        next_state.probe_cooldown)
     if not pok then
         -- Partial publication (no memory, ...): last_window is written
         -- last, so it did not advance and the window's accumulators are
@@ -1036,7 +1302,10 @@ local function control_window(self, n, now, owner)
     if not held then
         self.controller_updates = (self.controller_updates or 0) + 1
     end
-    self._last_limit = math.floor(next_state.limit)
+    local pub_limit = floor(next_state.limit)
+    self._last_limit = pub_limit
+    self._cached_limit = pub_limit
+    self._cached_limit_at = now
     st:delete_window(n)
 
     -- The hook contract is "after each controller publication": held
@@ -1045,11 +1314,13 @@ local function control_window(self, n, now, owner)
         pcall(cfg.on_update, {
             name = cfg.name,
             window = n,
-            limit = self._last_limit,
+            limit = pub_limit,
             float_limit = next_state.limit,
             long_rtt = next_state.long_rtt,
             short_rtt = next_state.short_rtt,
             gradient = next_state.gradient,
+            probe_restore = next_state.probe_restore,
+            probe_active = next_state.probe_restore ~= nil,
             samples = measurement.sample_count,
             held = false,
         })
@@ -1101,11 +1372,22 @@ end
 -- all: that leak is a documented limitation, surfaced through heartbeat
 -- expiry and the stuck diagnostics in state().
 function _M:exit_worker()
+    -- Mark this worker PID as cleanly exited before reconciling slots so
+    -- a replacement worker (HUP reload) never misclassifies it as a crash.
+    local st = self.st
+    if self._worker_pid ~= nil then
+        st:mark_pid_clean(self._worker_pid)
+        st:clear_pid_heartbeat(self._worker_pid)
+        if self._worker_id ~= nil then
+            st:clear_worker_pid(self._worker_id, self._worker_pid)
+        end
+    end
+
     local held = self._inflight
     if held <= 0 then
         return true
     end
-    local dict = self.st.dict
+    local dict = st.dict
     local n, err = dict:incr(self.K_inflight, -held)
     if not n then
         return internal_error(self, "exit incr(inflight)", err)
@@ -1171,44 +1453,67 @@ function _M:state()
     end
     local since_completion = last_completion and (now - last_completion)
 
-    -- Stuck diagnostics (design.md §9): the pool is exhausted and no
-    -- worker has seen a completion for stale_threshold seconds. A
-    -- completion-based controller cannot observe a fully hung backend;
-    -- backpressure still holds, and this flag makes it visible.
-    -- "Never completed" is not an infinite age: the clock starts when
-    -- this worker fills the pool (or, failing that, on the first look),
-    -- so a cold start that has not yet waited out the threshold is quiet.
+    -- Stuck diagnostics (design.md §9): the pool is exhausted AND has
+    -- remained continuously full with no completions on any worker for
+    -- stale_threshold seconds. Using min(since_completion, full_for)
+    -- prevents false positives when a healthy burst fills the pool right
+    -- after a long idle period while still catching both cold-start hangs
+    -- and mid-traffic hangs.
     local full = inflight ~= nil and limit ~= nil and inflight >= limit
+    local stalled = false
     if not full then
         self._full_since = nil
-    end
-    local silent_for = since_completion
-    if silent_for == nil and full then
+    else
         if not self._full_since then
             self._full_since = now
         end
-        silent_for = now - self._full_since
+        local full_for = now - self._full_since
+        if full_for < 0 then
+            full_for = 0
+        end
+        local silent_for = full_for
+        if since_completion ~= nil then
+            local sc_age = since_completion >= 0 and since_completion or 0
+            silent_for = math_min(sc_age, full_for)
+        end
+        stalled = silent_for > cfg.stale_threshold
     end
-    local stalled = full and silent_for ~= nil
-        and silent_for > cfg.stale_threshold
 
-    -- last closed window's raw accumulators (shared view)
-    local win = floor(now / cfg.sample_window) - 1
-    local acc = st:read_window(win)
+    -- Prefer the controller's persisted summary of the last processed
+    -- window (stays accurate after delete_window() clears accumulators);
+    -- fall back to the live previous window only before the first publish.
+    local last_sample_count = getnum(K.last_samples)
+    local last_overload_count = getnum(K.last_overloads)
+    local last_rejected = getnum(K.last_rejected)
+    local last_mean_rtt = getnum(K.last_mean_rtt)
+    if last_sample_count == nil then
+        local win = floor(now / cfg.sample_window) - 1
+        local acc = st:read_window(win)
+        if acc then
+            last_sample_count = acc.c
+            last_overload_count = acc.ovl + acc.tmo + acc.cer
+            last_rejected = acc.rej
+        end
+    end
 
     local capacity_ok, capacity = pcall(dict.capacity, dict)
     if not capacity_ok then capacity = nil end
     local free_ok, free = pcall(dict.free_space, dict)
     if not free_ok then free = nil end
 
-    local anomalies = 0
-    for _, v in pairs(self.anomalies) do
-        anomalies = anomalies + v
+    local anomalies_total = 0
+    local anomalies_copy = {}
+    for k, v in pairs(self.anomalies) do
+        anomalies_total = anomalies_total + v
+        anomalies_copy[k] = v
     end
+
+    local probe_restore = getnum(K.probe_restore)
 
     return {
         name = cfg.name,
         algorithm = cfg.algorithm,
+        dry_run = cfg.dry_run,
 
         limit = limit,
         float_limit = getnum(K.limit_f),
@@ -1218,30 +1523,35 @@ function _M:state()
         short_rtt = getnum(K.short_rtt),
         long_rtt = getnum(K.long_rtt),
         gradient = getnum(K.gradient),
-        probe_restore = getnum(K.probe_restore),
+        probe_restore = probe_restore,
+        probe_start = getnum(K.probe_start),
+        probe_active = probe_restore ~= nil,
 
         window = floor(now / cfg.sample_window),
         last_window = getnum(K.last_window),
         last_update = getnum(K.last_update),
-        last_sample_count = acc and acc.c or nil,
-        last_overload_count = acc and (acc.ovl + acc.tmo + acc.cer) or nil,
-        last_rejected = acc and acc.rej or nil,
+        last_sample_count = last_sample_count,
+        last_overload_count = last_overload_count,
+        last_rejected = last_rejected,
+        last_mean_rtt = last_mean_rtt,
 
         admitted_total = s.admitted_total,
         rejected_total = s.rejected_total,
+        would_reject_total = s.would_reject_total,
         sample_count = s.sample_count,
 
         controller_updates = self.controller_updates or 0,
         controller_skips = self.controller_skips or 0,
         internal_errors = self.internal_errors,
-        counter_anomalies = anomalies,
-        anomalies = self.anomalies,
+        counter_anomalies = anomalies_total,
+        anomalies = anomalies_copy,
         timer_failures = self.timer_failures or 0,
 
         last_completion_age = since_completion,
         controller_stalled = stalled,
         workers_active = active,
         workers_expected = expected,
+        abrupt_worker_exits = getnum(K.abrupt_worker_exits) or 0,
 
         shared_dict_capacity = capacity,
         shared_dict_free = free,

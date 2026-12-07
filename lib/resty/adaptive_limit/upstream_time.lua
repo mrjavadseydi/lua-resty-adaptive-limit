@@ -20,6 +20,8 @@
 
 local tonumber = tonumber
 local math_huge = math.huge
+local string_byte = string.byte
+local string_sub = string.sub
 
 local _M = {}
 
@@ -28,13 +30,47 @@ function _M.parse(raw, choice)
         return nil
     end
 
+    -- Fast path (99.9% of requests — single upstream attempt without
+    -- retries): tonumber() is JIT-compiled in LuaJIT with zero allocations
+    -- and returns nil on compound strings containing separators ("," / ":")
+    -- or multiple space-separated tokens.
+    local single = tonumber(raw)
+    if single ~= nil then
+        if single == single and single >= 0 and single < math_huge then
+            return single
+        end
+        return nil
+    end
+
+    -- Compound value (retries / redirects across upstream groups): byte
+    -- scanning avoids string.gmatch, which is NYI in LuaJIT.
+    local len = #raw
+    local i = 1
     local total = 0
     local max_v
     local last_v
     local count = 0
 
-    for token in raw:gmatch("[^,:%s]+") do
-        local v = tonumber(token)
+    while i <= len do
+        while i <= len do
+            local b = string_byte(raw, i)
+            if b ~= 44 and b ~= 58 and b ~= 32 and (b < 9 or b > 13) then
+                break
+            end
+            i = i + 1
+        end
+        if i > len then
+            break
+        end
+        local start = i
+        while i <= len do
+            local b = string_byte(raw, i)
+            if b == 44 or b == 58 or b == 32 or (b >= 9 and b <= 13) then
+                break
+            end
+            i = i + 1
+        end
+        local v = tonumber(string_sub(raw, start, i - 1))
         if v == nil or v ~= v or v < 0 or v == math_huge then
             return nil
         end

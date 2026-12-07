@@ -402,4 +402,110 @@ describe("admission", function()
         -- no state was reseeded under the foreign schema
         assert.Nil(dict._data["al:1:payments:limit"])
     end)
+
+    it("re-seeds an integer limit even when _last_limit was adopted as a float", function()
+        local _, dict = fresh_env()
+        dict._data["al:1:payments:limit"] = 7
+        dict._data["al:1:payments:limit_f"] = 7.85
+        runtime.started = false
+        runtime.registry = {}
+        runtime.order = {}
+        local limiter2 = assert(adaptive.new({ name = "payments",
+            shared_dict = "adaptive_limit", initial_limit = 10,
+            min_limit = 1, max_limit = 10 }))
+        assert(adaptive.start())
+        -- delete K_limit before first try_acquire
+        dict._data["al:1:payments:limit"] = nil
+        assert.True(limiter2:try_acquire())
+        assert.are.equal(7, dict._data["al:1:payments:limit"])
+    end)
+
+    it("refuses a limiter created after start() until start() initializes it", function()
+        fresh_env()
+        local late = assert(adaptive.new({ name = "late",
+            shared_dict = "adaptive_limit", initial_limit = 5 }))
+        local ok, err = late:try_acquire()
+        assert.falsy(ok)
+        assert.are.equal(errors.NOT_STARTED, err)
+        assert.True(adaptive.start())
+        assert.True(late:try_acquire())
+        assert.True(late:release(0.01, "success"))
+    end)
+
+    it("dry_run keeps slots and counts would_reject_total without shedding", function()
+        local limiter, dict = fresh_env({ initial_limit = 2, max_limit = 2,
+            dry_run = true })
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:try_acquire())
+        -- 3rd request exceeds limit=2: admitted in dry_run, slot kept
+        assert.True(limiter:try_acquire())
+        assert.are.equal(3, dict._data["al:1:payments:inflight"])
+        assert.are.equal(3, limiter._inflight)
+        assert.are.equal(1, limiter.stats.would_reject_total)
+        assert.are.equal(1, limiter.stats.rejected_total)
+        for _ = 1, 3 do
+            assert.True(limiter:release(0.01, "success"))
+        end
+        assert.are.equal(0, dict._data["al:1:payments:inflight"])
+        assert.True(limiter:state().dry_run)
+        assert.are.equal(1, limiter:state().would_reject_total)
+    end)
+
+    it("enforces priority_thresholds and reserves headroom for high priority", function()
+        local limiter, dict = fresh_env({
+            initial_limit = 10, min_limit = 1, max_limit = 10,
+            priority_thresholds = { low = 0.5, normal = 0.8, high = 1.0 },
+        })
+        -- Fill 5 slots with low priority
+        for _ = 1, 5 do
+            assert.True(limiter:try_acquire("low"))
+        end
+        -- 6th low-priority request sheds at floor(10 * 0.5) = 5
+        local ok, err = limiter:try_acquire("low")
+        assert.falsy(ok)
+        assert.are.equal(errors.REJECTED, err)
+        -- Normal priority still gets slots 6..8
+        for _ = 1, 3 do
+            assert.True(limiter:try_acquire("normal"))
+        end
+        ok, err = limiter:try_acquire("normal")
+        assert.falsy(ok)
+        assert.are.equal(errors.REJECTED, err)
+        -- High priority gets the last 2 reserved slots (9..10)
+        assert.True(limiter:try_acquire("high"))
+        assert.True(limiter:try_acquire("high"))
+        ok, err = limiter:try_acquire("high")
+        assert.falsy(ok)
+        assert.are.equal(errors.REJECTED, err)
+        assert.are.equal(10, dict._data["al:1:payments:inflight"])
+        -- Unknown priority fails safe to full limit and counts anomaly
+        assert.True(limiter:release(0.01, "success"))
+        assert.True(limiter:try_acquire("typo"))
+        assert.are.equal(1, limiter.anomalies.bad_priority)
+    end)
+
+    it("caches limit locally within limit_cache_ttl to avoid per-request shdict gets", function()
+        local limiter, dict = fresh_env({ limit_cache_ttl = 0.5 })
+        local gets = 0
+        local real_get = dict.get
+        dict.get = function(d, k)
+            if k == limiter.K_limit then gets = gets + 1 end
+            return real_get(d, k)
+        end
+        for _ = 1, 5 do
+            assert.True(limiter:try_acquire())
+            assert.True(limiter:release(0.01, "success"))
+        end
+        -- adopt_shared_state seeded the cache at ngx._now = 1000.0 -> 0 dict gets!
+        assert.are.equal(0, gets)
+        -- Past TTL: next try_acquire refreshes from shdict once
+        ngx._now = 1001.0
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(0.01, "success"))
+        assert.are.equal(1, gets)
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(0.01, "success"))
+        assert.are.equal(1, gets)
+        dict.get = real_get
+    end)
 end)

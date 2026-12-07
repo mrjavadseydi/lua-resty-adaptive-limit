@@ -35,8 +35,8 @@
 -- tests); start() refuses a dict that still has no expire.
 pcall(require, "resty.core")
 
-local WINDOW_FIELDS = { "c", "s", "ovl", "tmo", "cer", "err", "abt", "rej",
-    "cmp" }
+local WINDOW_FIELDS = { "c", "s", "ls", "ovl", "tmo", "cer", "err", "abt",
+    "rej", "cmp" }
 
 local floor = math.floor
 
@@ -65,37 +65,61 @@ function _M.new(dict, name)
         long_rtt    = prefix .. "long_rtt",
         short_rtt   = prefix .. "short_rtt",
         gradient    = prefix .. "gradient",
-        probe_restore = prefix .. "probe_restore", -- set only mid-probe
+        probe_restore  = prefix .. "probe_restore",  -- set only mid-probe
+        probe_start    = prefix .. "probe_start",    -- window id when active probe began
+        probe_offset   = prefix .. "probe_offset",   -- per-limiter stagger phase
+        probe_due      = prefix .. "probe_due",      -- deferred probe flag
+        probe_cooldown = prefix .. "probe_cooldown", -- post-probe refill window end
         last_window = prefix .. "last_window",
         last_update = prefix .. "last_update",
+        last_samples   = prefix .. "last_samples",
+        last_overloads = prefix .. "last_overloads",
+        last_rejected  = prefix .. "last_rejected",
+        last_mean_rtt  = prefix .. "last_mean_rtt",
         sample_window = prefix .. "sample_window",
         controller_lease = prefix .. "controller_lease",
+        abrupt_worker_exits = prefix .. "abrupt_exits",
     }
 
     local state = {
         dict = dict,
         K = K,
         prefix = prefix,
-        -- per-window key cache, rebuilt on window rollover by the
-        -- scheduler (control path); never touched by the request path
-        _win = { n = nil },
+        -- 2-slot per-window key cache: avoids ping-pong string reallocations
+        -- between flush(N) and control(N-1)/state() on the control path.
+        _win_a = { n = nil },
+        _win_b = { n = nil },
+        _win_next_b = false,
     }
 
     return setmetatable(state, { __index = _M })
 end
 
--- Window accumulator key cache: control path only.
+-- Window accumulator key cache (2-slot): control path only.
 function _M:window_keys(n)
-    local cache = self._win
-    if cache.n ~= n then
-        local p = self.prefix .. "w:" .. n .. ":"
-        cache.n = n
-        for i = 1, #WINDOW_FIELDS do
-            local f = WINDOW_FIELDS[i]
-            cache[f] = p .. f
-        end
+    local a = self._win_a
+    if a.n == n then
+        return a
     end
-    return cache
+    local b = self._win_b
+    if b.n == n then
+        return b
+    end
+    local slot
+    if self._win_next_b then
+        slot = b
+        self._win_next_b = false
+    else
+        slot = a
+        self._win_next_b = true
+    end
+    local p = self.prefix .. "w:" .. n .. ":"
+    slot.n = n
+    for i = 1, #WINDOW_FIELDS do
+        local f = WINDOW_FIELDS[i]
+        slot[f] = p .. f
+    end
+    return slot
 end
 
 -- Atomic add of a partial aggregate into window n. init 0 makes the
@@ -181,9 +205,66 @@ function _M:heartbeat(worker_id, now, ttl)
     return self.dict:safe_set(self.prefix .. "hb:" .. worker_id, now, ttl)
 end
 
-function _M:worker_alive(worker_id, now)
+function _M:worker_alive(worker_id, _now)
     local v = self.dict:get(self.prefix .. "hb:" .. worker_id)
     return v ~= nil, v
+end
+
+-- PID-scoped worker lifecycle markers used to distinguish graceful HUP
+-- reload drains from abrupt SIGKILL/segfault respawns (where nginx
+-- immediately reuses the same worker_id and refreshes hb:<worker_id>).
+function _M:get_worker_pid(worker_id)
+    return self.dict:get(self.prefix .. "wpid:" .. worker_id)
+end
+
+function _M:set_worker_pid(worker_id, pid)
+    return self.dict:safe_set(self.prefix .. "wpid:" .. worker_id, pid)
+end
+
+function _M:clear_worker_pid(worker_id, pid)
+    local key = self.prefix .. "wpid:" .. worker_id
+    if self.dict:get(key) == pid then
+        self.dict:delete(key)
+    end
+end
+
+function _M:pid_heartbeat(pid, now, ttl)
+    return self.dict:safe_set(self.prefix .. "whb:" .. pid, now, ttl)
+end
+
+function _M:pid_alive(pid)
+    return self.dict:get(self.prefix .. "whb:" .. pid) ~= nil
+end
+
+function _M:clear_pid_heartbeat(pid)
+    self.dict:delete(self.prefix .. "whb:" .. pid)
+end
+
+function _M:mark_pid_exiting(pid, ttl)
+    return self.dict:safe_set(self.prefix .. "wshut:" .. pid, 1, ttl or 300)
+end
+
+function _M:mark_pid_clean(pid, ttl)
+    return self.dict:safe_set(self.prefix .. "wclean:" .. pid, 1, ttl or 60)
+end
+
+function _M:pid_clean_or_exiting(pid)
+    return self.dict:get(self.prefix .. "wclean:" .. pid) ~= nil
+        or self.dict:get(self.prefix .. "wshut:" .. pid) ~= nil
+end
+
+function _M:record_abrupt_exit()
+    local dict = self.dict
+    local key = self.K.abrupt_worker_exits
+    local v, err = dict:incr(key, 1)
+    if err == "not found" then
+        local ok, aerr = dict:safe_add(key, 0)
+        if not ok and aerr ~= "exists" then
+            return nil, aerr
+        end
+        v, err = dict:incr(key, 1)
+    end
+    return v, err
 end
 
 function _M:read_schema()
@@ -203,9 +284,11 @@ function _M:read_controller_state()
     local K = self.K
     local cs = {}
     local fields = { "limit", "limit_f", "long_rtt", "short_rtt",
-        "probe_restore", "last_window" }
+        "probe_restore", "probe_start", "probe_offset", "probe_due",
+        "probe_cooldown", "last_window" }
     local keys = { K.limit, K.limit_f, K.long_rtt, K.short_rtt,
-        K.probe_restore, K.last_window }
+        K.probe_restore, K.probe_start, K.probe_offset, K.probe_due,
+        K.probe_cooldown, K.last_window }
     for i = 1, #fields do
         local v, err = dict:get(keys[i])
         if v == nil and err and err ~= "not found" then
@@ -223,8 +306,12 @@ end
 -- way. (Writing last_window first instead would skip the window; both
 -- failure orders are bounded, the repeated-update order keeps more
 -- signal.)
+-- Optional trailing arguments (probe_start, probe_due, summary) keep the
+-- historical 7-argument signature backwards compatible.
 function _M:publish_controller_state(limit_f, long_rtt, short_rtt, gradient,
-                                     probe_restore, last_window, now)
+                                     probe_restore, last_window, now,
+                                     probe_start, probe_due, summary,
+                                     probe_cooldown)
     local dict = self.dict
     local K = self.K
     -- nil RTT state means "no valid value" (not seeded yet, or dropped by
@@ -240,11 +327,26 @@ function _M:publish_controller_state(limit_f, long_rtt, short_rtt, gradient,
         -- diagnostics only; kept across held windows (which carry none)
         dict:safe_set(K.gradient, gradient)
     end
+    if summary then
+        -- diagnostics only: persist last closed window's counts so state()
+        -- stays accurate after delete_window() cleans up the accumulators.
+        dict:safe_set(K.last_samples, summary.samples)
+        dict:safe_set(K.last_overloads, summary.overloads)
+        dict:safe_set(K.last_rejected, summary.rejected)
+        if summary.mean_rtt ~= nil then
+            dict:safe_set(K.last_mean_rtt, summary.mean_rtt)
+        else
+            dict:delete(K.last_mean_rtt)
+        end
+    end
     local ok, err = put(K.limit_f, limit_f)
-    if ok then ok, err = put(K.limit, math.floor(limit_f)) end
+    if ok then ok, err = put(K.limit, floor(limit_f)) end
     if ok then ok, err = put(K.long_rtt, long_rtt) end
     if ok then ok, err = put(K.short_rtt, short_rtt) end
     if ok then ok, err = put(K.probe_restore, probe_restore) end
+    if ok then ok, err = put(K.probe_start, probe_start) end
+    if ok then ok, err = put(K.probe_due, probe_due and 1 or nil) end
+    if ok then ok, err = put(K.probe_cooldown, probe_cooldown) end
     if ok then ok, err = put(K.last_update, now) end
     if ok then ok, err = put(K.last_window, last_window) end
     if not ok then

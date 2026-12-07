@@ -303,4 +303,129 @@ describe("control_window measurement validation", function()
         assert.falsy(ok)
         assert.True(tostring(err):find("expire", 1, true) ~= nil)
     end)
+
+    it("geometric_mean resists a single 10s outlier in a 30-request window", function()
+        local limiter = fresh_limiter({
+            initial_limit = 50, min_limit = 1, max_limit = 100,
+            rtt_aggregation = "geometric_mean",
+        })
+        local dict = ngx.shared.adaptive_limit
+        -- Seed baseline at 20ms
+        dict:set("al:1:pay:long_rtt", 0.020)
+        dict:set("al:1:pay:short_rtt", 0.020)
+        for _ = 1, 29 do
+            assert.True(limiter:try_acquire())
+            assert.True(limiter:release(0.020, "success"))
+        end
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(10.0, "success"))
+        limiter:flush(1005)
+        assert.True(limiter:control_window(100, 1015))
+        -- Geometric mean = exp((29*ln(0.02) + ln(10))/30) ~= 0.0246s (< 2x baseline!)
+        -- Arithmetic mean would have been 0.353s (17.6x baseline) and shed sharply!
+        assert.are.equal(50, dict:get("al:1:pay:limit"))
+        local st = limiter:state()
+        assert.True(st.last_mean_rtt < 0.030, "geometric mean spiked: " .. tostring(st.last_mean_rtt))
+        -- Persisted summary stays visible even after delete_window()
+        assert.are.equal(30, st.last_sample_count)
+        -- Mutating state().anomalies does not mutate internal state
+        st.anomalies.injected = 999
+        assert.is_nil(limiter.anomalies.injected)
+    end)
+
+    it("clamps probe_restore on reload instead of stranding the reduced probe limit", function()
+        local limiter = fresh_limiter({
+            initial_limit = 50, min_limit = 1, max_limit = 1000,
+            probe_interval = 30, probe_stagger = false,
+        })
+        local dict = ngx.shared.adaptive_limit
+        -- Mid-probe: limit=400, probe_restore=800, probe_start=30
+        assert(limiter.st:publish_controller_state(400, 0.020, 0.020, 1.0,
+            800, 31, 320, 30, nil))
+        -- Reload lowers max_limit to 500
+        runtime.started = false
+        runtime.registry = {}
+        runtime.order = {}
+        local reloaded = assert(adaptive.new({
+            name = "pay", shared_dict = "adaptive_limit",
+            initial_limit = 50, min_limit = 1, max_limit = 500,
+            sample_window = 10, probe_interval = 30, probe_stagger = false,
+        }))
+        assert(adaptive.start())
+        -- adopt_shared_state clamped probe_restore 800 -> 500 immediately
+        assert.are.equal(500, dict:get("al:1:pay:probe_restore"))
+        -- Window 32 completes the probe and restores to 500 (not stranded at 400)
+        for _ = 1, 25 do
+            assert.True(reloaded:try_acquire())
+            assert.True(reloaded:release(0.020, "success"))
+        end
+        reloaded:flush(325)
+        assert.True(reloaded:control_window(32, 335))
+        assert.are.equal(0, reloaded.internal_errors)
+        assert.are.equal(500, dict:get("al:1:pay:limit"))
+        assert.is_nil(dict:get("al:1:pay:probe_restore"))
+    end)
+
+    it("abandons stale _flush_pending after a prolonged no-memory outage", function()
+        local limiter = fresh_limiter()
+        local dict = ngx.shared.adaptive_limit
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(0.010, "success"))
+        local real_add = dict.safe_add
+        dict.safe_add = function(d, k, ...)
+            if k:find(":w:", 1, true) then return false, "no memory" end
+            return real_add(d, k, ...)
+        end
+        limiter:flush(1005) -- fails on window 100 -> _flush_pending = 100
+        assert.are.equal(100, limiter._flush_pending)
+        dict.safe_add = real_add
+        -- Advance well past window 100's grace period (window 105)
+        limiter:flush(1055)
+        assert.is_nil(limiter._flush_pending)
+        assert.are.equal(1, limiter.anomalies.stale_flush_dropped)
+        -- Dead window 100 keys were NOT created
+        assert.is_nil(dict:get(win_key(100, "c")))
+        -- New traffic lands cleanly in current window 105
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(0.015, "success"))
+        limiter:flush(1056)
+        assert.are.equal(1, dict:get(win_key(105, "c")))
+    end)
+
+    it("recovers from a large backward NTP clock step instead of freezing control()", function()
+        local limiter = fresh_limiter({ sample_window = 1 })
+        local dict = ngx.shared.adaptive_limit
+        dict:set("al:1:pay:last_window", 2000)
+        -- Clock stepped backwards by 120 seconds (n_ready = 1878 << 2000)
+        limiter:control(1880)
+        assert.are.equal(1, limiter.anomalies.clock_jump_back)
+        assert.True(dict:get("al:1:pay:last_window") < 1880)
+    end)
+
+    it("runs a custom pluggable algorithm through safe_update", function()
+        local called = 0
+        local custom = {
+            name = "custom_fixed_step",
+            update = function(state, m, cfg)
+                called = called + 1
+                if m.sample_count < cfg.min_samples then
+                    return { limit = state.limit, held = true }
+                end
+                return { limit = math.min(cfg.max_limit, state.limit + 2), held = false }
+            end,
+        }
+        local limiter = fresh_limiter({
+            algorithm = custom, initial_limit = 10, min_limit = 1, max_limit = 50,
+            min_samples = 5,
+        })
+        for _ = 1, 5 do
+            assert.True(limiter:try_acquire())
+            assert.True(limiter:release(0.010, "success"))
+        end
+        limiter:flush(1005)
+        assert.True(limiter:control_window(100, 1015))
+        assert.are.equal(1, called)
+        assert.are.equal(12, ngx.shared.adaptive_limit:get("al:1:pay:limit"))
+        assert.are.equal("custom_fixed_step", limiter:state().algorithm)
+    end)
 end)

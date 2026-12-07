@@ -504,3 +504,81 @@ location /stats {
 --- no_error_log
 [alert]
 
+=== TEST 11: subrequest always bypasses even when allow_internal = true
+--- http_config
+lua_package_path '/work/lib/?.lua;;';
+lua_shared_dict adaptive_limit 1m;
+init_worker_by_lua_block {
+    local adaptive = require("resty.adaptive_limit")
+    PAY = assert(adaptive.new({ name = "pay", shared_dict = "adaptive_limit",
+        initial_limit = 10, min_limit = 1, max_limit = 10,
+        allow_internal = true }))
+    assert(adaptive.start())
+}
+--- config
+location /parent {
+    content_by_lua_block {
+        local res = ngx.location.capture("/sub")
+        ngx.say("sub=", res.body:gsub("\n$", ""),
+            " inflight=", ngx.shared.adaptive_limit:get("al:1:pay:inflight"),
+            " admitted=", PAY.stats.admitted_total)
+    }
+}
+location /sub {
+    access_by_lua_block { PAY:access() }
+    content_by_lua_block { ngx.say("sub_ok") }
+    log_by_lua_block { PAY:log() }
+}
+--- request
+GET /parent
+--- response_body
+sub=sub_ok inflight=0 admitted=0
+--- no_error_log
+[error]
+
+=== TEST 12: priority_thresholds and dry_run through access/log
+--- http_config
+lua_package_path '/work/lib/?.lua;;';
+lua_shared_dict adaptive_limit 1m;
+init_worker_by_lua_block {
+    local adaptive = require("resty.adaptive_limit")
+    PRIO = assert(adaptive.new({ name = "prio", shared_dict = "adaptive_limit",
+        initial_limit = 4, min_limit = 1, max_limit = 4,
+        priority_thresholds = { low = 0.5, high = 1.0 } }))
+    SHADOW = assert(adaptive.new({ name = "shadow", shared_dict = "adaptive_limit",
+        initial_limit = 1, min_limit = 1, max_limit = 1,
+        dry_run = true }))
+    assert(adaptive.start())
+    assert(PRIO:try_acquire())
+    assert(PRIO:try_acquire())
+    assert(SHADOW:try_acquire())
+}
+--- config
+location /low {
+    access_by_lua_block { PRIO:guard({ priority = "low" }) }
+    content_by_lua_block { ngx.say("low_ok") }
+    log_by_lua_block { PRIO:log() }
+}
+location /high {
+    access_by_lua_block { PRIO:guard({ priority = "high" }) }
+    content_by_lua_block { ngx.say("high_ok") }
+    log_by_lua_block { PRIO:log() }
+}
+location /shadow {
+    access_by_lua_block { SHADOW:guard() }
+    content_by_lua_block { ngx.say("shadow_ok would_reject=", SHADOW.stats.would_reject_total) }
+    log_by_lua_block { SHADOW:log() }
+}
+--- request eval
+["GET /low", "GET /high", "GET /shadow"]
+--- error_code eval
+[503, 200, 200]
+--- response_body_like eval
+[
+    qr/503 Service/,
+    qr/^high_ok$/,
+    qr/^shadow_ok would_reject=1$/
+]
+--- no_error_log
+[error]
+

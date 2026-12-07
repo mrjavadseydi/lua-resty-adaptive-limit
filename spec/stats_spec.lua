@@ -212,4 +212,88 @@ describe("controller_stalled across workers", function()
         assert.are.equal(1020, limiter.st:worker_last_completion(1))
         ngx._worker_count = nil
     end)
+
+    it("does not false-positive after an idle period longer than stale_threshold", function()
+        runtime.started = false
+        runtime.registry = {}
+        runtime.order = {}
+        ngx.reset()
+        ngx.shared.adaptive_limit = ngx.make_dict()
+        local limiter = assert(adaptive.new({ name = "pay",
+            shared_dict = "adaptive_limit", initial_limit = 2, max_limit = 2,
+            stale_threshold = 30 }))
+        assert(adaptive.start())
+        -- Complete a request at t=1000, then stay completely idle for 120s
+        ngx._now = 1000
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:release(0.01, "success"))
+        -- At t=1120, a healthy burst fills the pool
+        ngx._now = 1120
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:try_acquire())
+        -- 5ms into the burst: pool is full and last_completion was 120s ago,
+        -- but the pool has only been full for 0.005s -> NOT stalled!
+        ngx._now = 1120.005
+        assert.False(limiter:state().controller_stalled)
+        -- If the burst genuinely hangs past stale_threshold -> stalled!
+        ngx._now = 1151
+        assert.True(limiter:state().controller_stalled)
+    end)
+end)
+
+describe("abrupt worker crash vs graceful reload detection", function()
+    local scheduler = require "resty.adaptive_limit.scheduler"
+
+    local function boot_worker(dict, pid, now)
+        runtime.started = false
+        runtime.registry = {}
+        runtime.order = {}
+        scheduler.reset()
+        ngx._now = now
+        ngx._worker_id = 0
+        ngx._worker_pid = pid
+        ngx.shared.adaptive_limit = dict
+        local l = assert(adaptive.new({ name = "pay",
+            shared_dict = "adaptive_limit", initial_limit = 10,
+            min_limit = 1, max_limit = 100 }))
+        assert(adaptive.start())
+        return l
+    end
+
+    it("detects SIGKILL respawn (same worker_id, new PID, no clean exit)", function()
+        ngx.reset()
+        local dict = ngx.make_dict()
+        local old = boot_worker(dict, 1001, 1000)
+        old:tick(1001, 0)
+        -- Simulate SIGKILL: old dies without exit_worker() or on_worker_exiting();
+        -- its whb:1001 expires after HB_TTL
+        dict:delete("al:1:pay:whb:1001")
+        -- Nginx respawns worker 0 with PID 1002
+        local replacement = boot_worker(dict, 1002, 1002)
+        -- Before HB_TTL elapses: still watching
+        replacement:tick(1005, 0)
+        assert.are.equal(0, replacement:state().abrupt_worker_exits)
+        -- After HB_TTL elapses: confirmed abrupt crash
+        replacement:tick(1008, 0)
+        assert.are.equal(1, replacement:state().abrupt_worker_exits)
+        assert.are.equal(1, replacement.anomalies.worker_crash_detected)
+    end)
+
+    it("produces zero crash alerts on graceful HUP reload (even with slow drain)", function()
+        ngx.reset()
+        local dict = ngx.make_dict()
+        local old = boot_worker(dict, 2001, 1000)
+        old:tick(1001, 0)
+        -- Graceful reload: old worker's timer receives premature=true
+        old:on_worker_exiting()
+        dict:delete("al:1:pay:whb:2001")
+        -- Replacement worker starts while old worker is still draining
+        local replacement = boot_worker(dict, 2002, 1002)
+        replacement:tick(1010, 0)
+        assert.are.equal(0, replacement:state().abrupt_worker_exits)
+        assert.Nil(replacement.anomalies.worker_crash_detected)
+        -- Old worker eventually finishes draining
+        old:exit_worker()
+        assert.are.equal(0, replacement:state().abrupt_worker_exits)
+    end)
 end)

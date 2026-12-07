@@ -390,10 +390,15 @@ Given window measurement `m` and current state:
    recalculation and BBR's PROBE_RTT; both controllers share it via
    `controller.common`.)
 5. `gradient = clamp(rtt_tolerance * long_rtt' / short_rtt', min_gradient, 1.0)`
-6. If the window contains a rejection, offered demand reached the cap:
+   (computed only when `sample_count >= min_samples`; failure-only backoff
+   windows do not reuse a stale prior gradient).
+6. If the window contains a rejection, is not congested (`gradient >= 1.0`),
+   and did not trigger explicit backoff, offered demand reached the cap:
    `headroom = clamp(sqrt(limit), headroom_min, headroom_max)`. Otherwise
-   `headroom = 0`, preventing app-limited traffic from causing growth.
-7. `candidate = limit * gradient + headroom`
+   `headroom = 0`, preventing app-limited drift and avoiding the small-limit
+   fixed point $L = 1 / (1 - g)^2$ where `sqrt(limit)` would block shedding
+   below 4 (simulation L).
+7. `candidate = limit * eff_gradient + headroom`
 8. On explicit overload: `candidate = min(candidate, limit * overload_backoff)`.
 9. `limit' = clamp(limit * (1 - smoothing) + candidate * smoothing,
    min_limit, max_limit)`
@@ -586,7 +591,7 @@ self-heal immediately as old workers finish draining.
 |---|---|
 | Algorithm math (hand-computed values, edge inputs) | busted `spec/*_spec.lua` |
 | Controller properties under generated inputs | busted fuzz specs (seeded PRNG) |
-| Scenarios A–I (I: sustained congestion without failures) | deterministic simulations (`spec/simulation_spec.lua`) |
+| Scenarios A–M (including small-capacity and discrete-event FIFO queue) | deterministic simulations (`spec/simulation_spec.lua`) |
 | Admission races, multi-worker caps | Test::Nginx `t/admission.t`, `t/multi_worker.t` (1/2/4 workers, 100 concurrent vs limit 10, thousands of reps) |
 | Lifecycle (§2 contract) | `t/lifecycle.t` |
 | Reload under traffic | `t/resilience.t`, `benchmark/resilience.sh` (HUP × N while wrk drives requests) |

@@ -54,7 +54,13 @@ local FAILURE_MODES = {
 local LATENCY_SOURCES = {
     request_time = true,
     upstream_response_time = true,
+    upstream_header_time = true,
     manual = true,
+}
+
+local RTT_AGGREGATIONS = {
+    mean = true,
+    geometric_mean = true,
 }
 
 local UPSTREAM_CHOICES = {
@@ -74,14 +80,16 @@ local NAME_MAX = 63
 local KNOWN = {}
 for _, k in ipairs({
     "name", "shared_dict", "algorithm", "profile", "failure_mode",
-    "latency_source", "upstream_time_choice", "rejection_status",
-    "retry_after", "stale_threshold", "allow_internal", "on_update",
-    "on_anomaly", "outcome_classifier", "min_limit", "max_limit",
-    "initial_limit", "sample_window", "aggregation_grace", "min_samples",
-    "rtt_tolerance", "min_gradient", "smoothing", "headroom_min",
-    "headroom_max", "baseline_alpha", "sample_alpha",
-    "overload_min_samples", "overload_failure_ratio", "overload_backoff",
-    "probe_interval", "probe_fraction", "aimd_increment", "aimd_decrease",
+    "latency_source", "upstream_time_choice", "rtt_aggregation",
+    "rejection_status", "retry_after", "retry_after_jitter",
+    "stale_threshold", "allow_internal", "dry_run", "priority_thresholds",
+    "limit_cache_ttl", "on_update", "on_anomaly", "outcome_classifier",
+    "min_limit", "max_limit", "initial_limit", "sample_window",
+    "aggregation_grace", "min_samples", "rtt_tolerance", "min_gradient",
+    "smoothing", "headroom_min", "headroom_max", "baseline_alpha",
+    "sample_alpha", "overload_min_samples", "overload_failure_ratio",
+    "overload_backoff", "probe_interval", "probe_fraction", "probe_stagger",
+    "aimd_increment", "aimd_decrease",
 }) do
     KNOWN[k] = true
 end
@@ -123,9 +131,25 @@ function _M.build(user)
         return nil, fail("shared_dict must be the name of a lua_shared_dict zone")
     end
 
-    local algorithm = user.algorithm or "gradient2"
-    if not ALGORITHMS[algorithm] then
-        return nil, fail("algorithm must be \"gradient2\" or \"aimd\"")
+    local raw_algorithm = user.algorithm
+    local algorithm
+    local custom_algorithm
+    if raw_algorithm == nil then
+        algorithm = "gradient2"
+    elseif type(raw_algorithm) == "string" then
+        if not ALGORITHMS[raw_algorithm] then
+            return nil, fail("algorithm must be \"gradient2\", \"aimd\", or a controller table")
+        end
+        algorithm = raw_algorithm
+    elseif type(raw_algorithm) == "table" and type(raw_algorithm.update) == "function" then
+        if raw_algorithm.name ~= nil
+            and (type(raw_algorithm.name) ~= "string" or #raw_algorithm.name == 0) then
+            return nil, fail("custom algorithm name must be a non-empty string")
+        end
+        algorithm = raw_algorithm.name or "custom"
+        custom_algorithm = raw_algorithm
+    else
+        return nil, fail("algorithm must be \"gradient2\", \"aimd\", or a controller table with update()")
     end
 
     local profile_name = user.profile or "balanced"
@@ -152,17 +176,30 @@ function _M.build(user)
         return nil, fail("failure_mode must be \"fail_open\" or \"fail_closed\"")
     end
 
+    local allow_internal = user.allow_internal
+    if allow_internal == nil then allow_internal = false end
+    local dry_run = user.dry_run
+    if dry_run == nil then dry_run = false end
+    local probe_stagger = user.probe_stagger
+    if probe_stagger == nil then probe_stagger = true end
+
     local cfg = {
         name = name,
         shared_dict = shared_dict,
         algorithm = algorithm,
+        custom_algorithm = custom_algorithm,
         failure_mode = failure_mode,
         latency_source = user.latency_source or "request_time",
         upstream_time_choice = user.upstream_time_choice or "last",
+        rtt_aggregation = user.rtt_aggregation or "mean",
         rejection_status = user.rejection_status or 503,
         retry_after = user.retry_after or 1,
+        retry_after_jitter = user.retry_after_jitter or 0,
         stale_threshold = opt("stale_threshold", 30),
-        allow_internal = user.allow_internal or false,
+        allow_internal = allow_internal,
+        dry_run = dry_run,
+        limit_cache_ttl = user.limit_cache_ttl or 0,
+        probe_stagger = probe_stagger,
         on_update = user.on_update,
         on_anomaly = user.on_anomaly,
         outcome_classifier = user.outcome_classifier,
@@ -170,10 +207,13 @@ function _M.build(user)
 
     if not LATENCY_SOURCES[cfg.latency_source] then
         return nil, fail("latency_source must be \"request_time\", " ..
-            "\"upstream_response_time\" or \"manual\"")
+            "\"upstream_response_time\", \"upstream_header_time\" or \"manual\"")
     end
     if not UPSTREAM_CHOICES[cfg.upstream_time_choice] then
         return nil, fail("upstream_time_choice must be \"last\", \"max\" or \"sum\"")
+    end
+    if not RTT_AGGREGATIONS[cfg.rtt_aggregation] then
+        return nil, fail("rtt_aggregation must be \"mean\" or \"geometric_mean\"")
     end
 
     local err = integer_in_range(cfg.rejection_status,
@@ -183,12 +223,48 @@ function _M.build(user)
     if not finite_number(cfg.retry_after) or cfg.retry_after < 0 then
         return nil, fail("retry_after must be a non-negative number")
     end
+    cfg.retry_after_header = tostring(cfg.retry_after)
+
+    if not finite_number(cfg.retry_after_jitter)
+        or cfg.retry_after_jitter < 0 or cfg.retry_after_jitter > 1 then
+        return nil, fail("retry_after_jitter must be in [0, 1]")
+    end
 
     if not finite_number(cfg.stale_threshold) or cfg.stale_threshold <= 0 then
         return nil, fail("stale_threshold must be a positive number")
     end
     if type(cfg.allow_internal) ~= "boolean" then
         return nil, fail("allow_internal must be a boolean")
+    end
+    if type(cfg.dry_run) ~= "boolean" then
+        return nil, fail("dry_run must be a boolean")
+    end
+    if type(cfg.probe_stagger) ~= "boolean" then
+        return nil, fail("probe_stagger must be a boolean")
+    end
+    if not finite_number(cfg.limit_cache_ttl) or cfg.limit_cache_ttl < 0 then
+        return nil, fail("limit_cache_ttl must be a non-negative number")
+    end
+    if user.priority_thresholds ~= nil then
+        if type(user.priority_thresholds) ~= "table" then
+            return nil, fail("priority_thresholds must be a table")
+        end
+        local thresholds = {}
+        local count = 0
+        for k, v in pairs(user.priority_thresholds) do
+            if type(k) ~= "string" or #k == 0 then
+                return nil, fail("priority_thresholds keys must be non-empty strings")
+            end
+            if not finite_number(v) or v <= 0 or v > 1 then
+                return nil, fail("priority_thresholds[\"" .. k .. "\"] must be in (0, 1]")
+            end
+            thresholds[k] = v
+            count = count + 1
+        end
+        if count == 0 then
+            return nil, fail("priority_thresholds must not be empty")
+        end
+        cfg.priority_thresholds = thresholds
     end
     if cfg.on_update ~= nil and type(cfg.on_update) ~= "function" then
         return nil, fail("on_update must be a function")

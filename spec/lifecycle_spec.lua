@@ -114,6 +114,32 @@ describe("access/log lifecycle", function()
             ._data["al:1:pay:inflight"])
     end)
 
+    it("subrequests always bypass admission even when allow_internal = true", function()
+        local limiter = fresh_limiter({ allow_internal = true })
+        ngx._internal = true
+        ngx.is_subrequest = true
+        assert.True(limiter:access())
+        assert.are.equal(3, ngx.ctx[limiter._ctx_key])
+        assert.are.equal(0, ngx.shared.adaptive_limit
+            ._data["al:1:pay:inflight"])
+    end)
+
+    it("forwards opts.priority through access() and guard()", function()
+        local limiter = fresh_limiter({
+            initial_limit = 4, max_limit = 4,
+            priority_thresholds = { low = 0.5, high = 1.0 },
+        })
+        assert.True(limiter:try_acquire())
+        assert.True(limiter:try_acquire())
+        ngx.ctx = {}
+        local ok, err = limiter:access({ priority = "low" })
+        assert.falsy(ok)
+        assert.are.equal(errors.REJECTED, err)
+        ngx.ctx = {}
+        assert.True(limiter:guard({ priority = "high" }))
+        assert.True(limiter:log())
+    end)
+
     it("bypass admits nothing and log() releases nothing", function()
         local limiter = fresh_limiter()
         assert.True(limiter:access({ bypass = true }))
@@ -254,6 +280,16 @@ describe("default observation classifier", function()
         ngx.var.upstream_response_time = "-"
         assert.Nil(limiter.default_observation(limiter))
     end)
+
+    it("parses upstream_header_time when configured", function()
+        local limiter = fresh_limiter({
+            latency_source = "upstream_header_time",
+        })
+        ngx.status = 200
+        ngx.var.upstream_header_time = "0.004, 0.009"
+        local latency = limiter.default_observation(limiter)
+        assert.True(math.abs(latency - 0.009) < 1e-9)
+    end)
 end)
 
 describe("http.reject helper", function()
@@ -263,6 +299,17 @@ describe("http.reject helper", function()
         http.reject(limiter.cfg, errors.REJECTED)
         assert.are.equal(503, ngx._last_exit)
         assert.are.equal("2", ngx.header["Retry-After"])
+    end)
+
+    it("supports Retry-After jitter within configured bounds", function()
+        local limiter = fresh_limiter({ rejection_status = 503,
+            retry_after = 4, retry_after_jitter = 0.5 })
+        for _ = 1, 30 do
+            http.reject(limiter.cfg, errors.REJECTED)
+            local v = tonumber(ngx.header["Retry-After"])
+            assert.True(v ~= nil and v % 1 == 0 and v >= 2 and v <= 6,
+                "jittered Retry-After out of [2, 6]: " .. tostring(v))
+        end
     end)
 
     it("maps internal errors to 500 without Retry-After header", function()
