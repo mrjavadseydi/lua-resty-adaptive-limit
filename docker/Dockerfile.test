@@ -47,7 +47,8 @@ RUN curl -fsSL https://luarocks.org/releases/luarocks-${LUAROCKS_VERSION}.tar.gz
         --with-lua-interpreter=luajit \
     && make && make install \
     && cd / && rm -rf /tmp/luarocks-${LUAROCKS_VERSION} \
-    && /usr/local/openresty/luajit/bin/luarocks install busted
+    && /usr/local/openresty/luajit/bin/luarocks install busted \
+    && /usr/local/openresty/luajit/bin/luarocks install luacheck
 
 # wrk for load generation (benchmarks + soak). Linked against OpenResty's
 # bundled LuaJIT — wrk's vendored LuaJIT/OpenSSL copies fail to build with

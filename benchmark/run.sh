@@ -75,23 +75,29 @@ stop_nginx() { # $1 conf $2 prefix
 }
 
 run_wrk() { # $1 name
-    local name=$1 rpss=""
+    local name=$1 rpss="" p99s="" non2xxs=""
     for k in $(seq 1 "$REPS"); do
         # --timeout: never let a wedged connection block the harness for
         # an hour; timeout(1) is the harness backstop (fail the rep)
         if timeout -k 5 40 wrk -t2 -c"$CONC" -d"$DUR" --timeout 5s --latency \
             "http://127.0.0.1:$PORT/work" > "$OUT/$name-r$k.txt" 2>&1; then
-            local rps=$(grep -oE "Requests/sec:[ ]+[0-9.]+" "$OUT/$name-r$k.txt" \
+            local rps p99 n2x
+            rps=$(grep -oE "Requests/sec:[ ]+[0-9.]+" "$OUT/$name-r$k.txt" \
                 | grep -oE "[0-9.]+")
+            p99=$(awk '/^[[:space:]]*99%/ {print $2; exit}' "$OUT/$name-r$k.txt")
+            n2x=$(awk '/Non-2xx or 3xx responses:/ {print $5; exit}' "$OUT/$name-r$k.txt")
             rpss="$rpss $rps"
+            p99s="$p99s ${p99:-n/a}"
+            non2xxs="$non2xxs ${n2x:-0}"
         else
             note "REP FAILED for $name-r$k (see $OUT/$name-r$k.txt)"
             rpss="$rpss FAIL"
         fi
     done
-    local median=$(echo $rpss | tr ' ' '\n' | grep -v FAIL | sort -n \
+    local median
+    median=$(printf '%s\n' "$rpss" | tr ' ' '\n' | grep -vE '^(FAIL|)$' | sort -n \
         | awk '{a[NR]=$1} END {if (NR>0) print a[int((NR+1)/2)]}')
-    echo "$name: median=${median:-FAIL} rps (reps:$rpss)" | tee -a "$OUT/summary.txt"
+    echo "$name: median=${median:-FAIL} rps (reps:$rpss | p99:$p99s | non2xx:$non2xxs)" | tee -a "$OUT/summary.txt"
 }
 
 machine_details > "$OUT/machine.txt"

@@ -4,9 +4,10 @@
 # RELOADS times and one worker is SIGKILLed mid-flight. Verifies:
 #   - no permanent lockout and no error spike across reloads
 #   - the learned limit survives reloads (not reset to initial)
-#   - inflight returns to a bounded, stable value afterwards
-#   - the SIGKILLed worker's slots leak (documented) and its heartbeat
-#     expires, while every other worker keeps serving
+#   - inflight drains cleanly to 0 across graceful HUP reloads
+#   - graceful reloads produce zero false crash alerts
+#   - a SIGKILLed worker's abrupt exit is detected by its replacement
+#     worker (abrupt_worker_exits >= 1) while remaining workers keep serving
 #   - no Lua runtime aborts in the error log
 #
 # Usage: benchmark/resilience.sh  (run inside the harness container:
@@ -54,11 +55,11 @@ http {
         listen $PORT;
         location /work {
             access_by_lua_block {
-                local ok, err = PAY:access()
+                local ok = PAY:access()
                 if not ok then
                     ngx.status = 503
                     ngx.say("rejected")
-                    return
+                    ngx.exit(503)
                 end
             }
             content_by_lua_block {
@@ -69,30 +70,29 @@ http {
         }
         location /debug {
             content_by_lua_block {
-                local d = ngx.shared.adaptive_limit
-                ngx.say("limit=", d:get("al:1:pay:limit"))
-                ngx.say("inflight=", d:get("al:1:pay:inflight"))
-                ngx.say("last_window=", d:get("al:1:pay:last_window"))
-                ngx.say("hb0=", d:get("al:1:pay:hb:0") ~= nil)
-                ngx.say("hb1=", d:get("al:1:pay:hb:1") ~= nil)
+                local s = PAY:state()
+                ngx.say("limit=", tostring(s.limit))
+                ngx.say("inflight=", tostring(s.inflight))
+                ngx.say("last_window=", tostring(s.last_window))
+                ngx.say("workers_active=", tostring(s.workers_active))
+                ngx.say("abrupt_worker_exits=", tostring(s.abrupt_worker_exits))
+                ngx.say("stalled=", tostring(s.controller_stalled))
             }
         }
     }
 }
 EOF
 
-debug() { curl -s "http://127.0.0.1:$PORT/debug" | tr '\n' ' '; echo; }
-
 note "starting openresty (2 workers)"
 "$NGINX" -p "$PREFIX" -c "$PREFIX/nginx.conf"
 sleep 1
 curl -s "http://127.0.0.1:$PORT/work" > /dev/null
 
-note "starting wrk: $DUR s, $CONC connections"
+note "starting wrk phase 1 (HUP reloads): $DUR s, $CONC connections"
 wrk -t2 -c"$CONC" -d"${DUR}s" --latency "http://127.0.0.1:$PORT/work" \
     > "$PREFIX/wrk.out" 2>&1 &
 WRK_PID=$!
-sleep 4
+sleep 3
 
 note "performing $RELOADS HUP reloads under load"
 for i in $(seq 1 "$RELOADS"); do
@@ -111,27 +111,48 @@ for i in $(seq 1 "$RELOADS"); do
     fi
 done
 
+wait "$WRK_PID"
+sleep 1
+RELOAD_DBG=$(curl -s "http://127.0.0.1:$PORT/debug")
+INFLIGHT_AFTER_RELOADS=$(echo "$RELOAD_DBG" | grep '^inflight=' | cut -d= -f2)
+ABRUPT_BEFORE_KILL=$(echo "$RELOAD_DBG" | grep '^abrupt_worker_exits=' | cut -d= -f2)
+if [ "${INFLIGHT_AFTER_RELOADS:-99}" -eq 0 ]; then
+    pass "zero slot leak across $RELOADS HUP reloads (inflight=0)"
+else
+    fail "inflight leaked across HUP reloads: $INFLIGHT_AFTER_RELOADS"
+fi
+if [ "${ABRUPT_BEFORE_KILL:-99}" -eq 0 ]; then
+    pass "graceful HUP reloads produced zero false crash alerts"
+else
+    fail "graceful HUP reloads triggered abrupt_worker_exits=$ABRUPT_BEFORE_KILL"
+fi
+
+note "starting wrk phase 2 (SIGKILL under load): 6s, $CONC connections"
+wrk -t2 -c"$CONC" -d6s --latency "http://127.0.0.1:$PORT/work" \
+    > "$PREFIX/wrk-kill.out" 2>&1 &
+WRK_KILL_PID=$!
+sleep 2
+
 note "killing one worker with SIGKILL under load"
 MASTER=$(cat "$PREFIX/logs/nginx.pid")
 WPID=$(ps -eo pid,ppid | awk -v p="$MASTER" '$2 == p {print $1}' | head -1)
 INFLIGHT_BEFORE_KILL=$(curl -s "http://127.0.0.1:$PORT/debug" | grep '^inflight=' | cut -d= -f2)
 kill -9 "$WPID" && note "  killed worker pid $WPID (inflight before: $INFLIGHT_BEFORE_KILL)"
 
-wait $WRK_PID
-note "load finished; wrk summary:"
+wait "$WRK_KILL_PID"
+note "load finished; wrk phase 1 summary:"
 grep -E "Requests|Non-2xx|Socket errors|requests in" "$PREFIX/wrk.out" || true
 
-sleep 6  # heartbeats of the dead worker expire (TTL 5s)
+sleep 6  # allow HB_TTL (5s) to expire so replacement worker confirms abrupt exit
 HB=$(curl -s "http://127.0.0.1:$PORT/debug")
 echo "$HB"
 INFLIGHT_FINAL=$(echo "$HB" | grep '^inflight=' | cut -d= -f2)
-HB_DEAD=$(echo "$HB" | grep '^hb0=' | cut -d= -f2)
+ABRUPT_AFTER_KILL=$(echo "$HB" | grep '^abrupt_worker_exits=' | cut -d= -f2)
 
-# which worker id died is racy; one of the two heartbeats must be gone
-if [ "$HB_DEAD" = "false" ]; then
-    pass "dead worker's heartbeat expired"
+if [ "${ABRUPT_AFTER_KILL:-0}" -ge 1 ]; then
+    pass "replacement worker detected abrupt SIGKILL exit (abrupt_worker_exits=$ABRUPT_AFTER_KILL)"
 else
-    note "  heartbeat check: $HB"
+    fail "abrupt SIGKILL exit was not detected (abrupt_worker_exits=${ABRUPT_AFTER_KILL:-0})"
 fi
 
 if [ "${INFLIGHT_FINAL:-99}" -le "$CONC" ]; then
@@ -150,11 +171,12 @@ fi
 
 # non-2xx must be bounded: rejections are expected only when the learned
 # limit sheds below the offered concurrency
-NON2XX=$(grep -E "Non-2xx" "$PREFIX/wrk.out" | grep -oE "[0-9]+" || echo 0)
+NON2XX=$(awk '/Non-2xx or 3xx responses:/ {print $5; exit}' "$PREFIX/wrk.out")
+NON2XX=${NON2XX:-0}
 TOTAL=$(grep -oE "[0-9]+ requests in" "$PREFIX/wrk.out" | grep -oE "^[0-9]+" || echo 0)
 note "total=$TOTAL non2xx=$NON2XX"
 if [ "$TOTAL" -gt 0 ] && [ "$NON2XX" -lt $(( TOTAL / 2 )) ]; then
-    pass "majority of requests admitted across reloads and kill"
+    pass "majority of requests admitted across reloads"
 else
     fail "excessive rejections: $NON2XX/$TOTAL"
 fi

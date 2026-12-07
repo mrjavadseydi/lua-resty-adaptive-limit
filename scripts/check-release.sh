@@ -83,8 +83,8 @@ for spec in "$ROCK" "$DEV"; do
     awk '{ print $2 }' "$tmp/pairs" | LC_ALL=C sort > "$tmp/listed"
     missing=$(LC_ALL=C comm -23 "$tmp/files" "$tmp/listed")
     extra=$(LC_ALL=C comm -13 "$tmp/files" "$tmp/listed")
-    [ -z "$missing" ] || bad "$spec does not ship: $(echo $missing)"
-    [ -z "$extra" ]   || bad "$spec lists files that do not exist: $(echo $extra)"
+    [ -z "$missing" ] || bad "$spec does not ship: $(printf '%s' "$missing" | tr '\n' ' ')"
+    [ -z "$extra" ]   || bad "$spec lists files that do not exist: $(printf '%s' "$extra" | tr '\n' ' ')"
     misnamed=$(awk '{
         p = $2; sub(/^lib\//, "", p); sub(/\.lua$/, "", p); gsub(/\//, ".", p)
         if (p != $1) print $1 "->" $2 }' "$tmp/pairs")
