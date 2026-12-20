@@ -55,19 +55,20 @@ the single source of truth (OPM reads it directly).
    `## [x.y.z] — YYYY-MM-DD` section and add its compare link.
 2. Bump `_VERSION`, update the README status line, and
    `git mv` the root rockspec to `lua-resty-adaptive-limit-x.y.z-1.rockspec`
-   (`version` and `source.tag`). A new module goes into **both** that
-   rockspec and `lua-resty-adaptive-limit-dev-1.rockspec`.
+   (`version` and `source.tag`). Set `description.license` to `MITNC-1.0`
+   to match `lua-resty-adaptive-limit-dev-1.rockspec`. Add any new modules
+   to **both** rockspecs.
 3. `make release-check VERSION=x.y.z && make test`, commit.
 4. `git tag -a vx.y.z -m vx.y.z && git push origin main vx.y.z`.
 
 The tag triggers `.github/workflows/release.yml`: the same consistency
 check, the full CI suite, then a GitHub Release (notes = the CHANGELOG
-section), LuaRocks and OPM uploads. The uploads need repository secrets
-`LUAROCKS_API_KEY` and `OPM_GITHUB_TOKEN` (a GitHub token with `read:org`
-and `user:email` scopes for the publishing account); a job whose secret
-is missing is skipped with a warning. Manual fallback:
-`luarocks upload lua-resty-adaptive-limit-x.y.z-1.rockspec --api-key=…`
-and `opm upload` (configured in `~/.opmrc`).
+section), and a LuaRocks upload. If the `LUAROCKS_API_KEY` repository secret
+is missing, the workflow skips the upload with a warning. To upload manually,
+run `luarocks upload lua-resty-adaptive-limit-x.y.z-1.rockspec --api-key=…`.
+
+OPM has no entry for MITNC-1.0. Local builds use its `proprietary` category,
+which OPM rejects for uploads, so the OPM publishing job is disabled.
 
 ## Reporting bugs
 

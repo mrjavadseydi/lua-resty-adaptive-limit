@@ -6,6 +6,10 @@ All notable changes are documented here. Format based on
 
 ## [Unreleased]
 
+### Changed
+- Switched from MIT to [MIT + NO CLAUDE (MITNC-1.0)](LICENSE).
+  OPM does not accept uploads under this license. Use LuaRocks for new releases.
+
 ## [0.2.1] — 2026-11-13
 
 ### Fixed

@@ -7,8 +7,7 @@ name: Release
 #   2. test     - the full CI suite (unit, integration matrix, minimum version)
 #   3. github   - GitHub Release with the CHANGELOG section as notes
 #   4. luarocks - needs secret LUAROCKS_API_KEY (luarocks.org > Settings > API keys)
-#   5. opm      - needs secret OPM_GITHUB_TOKEN (GitHub PAT with read:org and
-#                 user:email scopes, account mrjavadseydi; see opm docs)
+#   5. opm      - disabled because OPM does not accept MITNC-1.0
 #
 # Publishing jobs whose secret is not configured are skipped with a warning
 # annotation, so the GitHub Release still happens and the rest can be
@@ -96,6 +95,8 @@ jobs:
             --api-key="$LUAROCKS_API_KEY" --skip-pack --force
 
   opm:
+    # OPM rejects uploads with the proprietary license category.
+    if: false
     needs: [check, test]
     runs-on: ubuntu-latest
     env:

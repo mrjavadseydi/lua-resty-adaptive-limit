@@ -45,7 +45,6 @@ directive). No other runtime dependencies
 
 ```bash
 luarocks install lua-resty-adaptive-limit             # LuaRocks
-opm get mrjavadseydi/lua-resty-adaptive-limit         # OpenResty Package Manager
 luarocks install --dev lua-resty-adaptive-limit       # unreleased main branch
 ```
 
@@ -539,4 +538,6 @@ simulated property; the verification matrix lists the relevant checks.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+This branch uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+Section 2 excludes Anthropic and related parties and applies to redistributions
+and derivative works. Releases through v0.2.1 use the MIT License.

@@ -22,7 +22,7 @@ diagnostics, and no runtime dependencies beyond OpenResty >= 1.19.3.1
 and the lua-resty-core it bundles.
 ]],
    homepage = "https://github.com/mrjavadseydi/lua-resty-adaptive-limit",
-   license = "MIT",
+   license = "MITNC-1.0",
 }
 dependencies = {
    "lua >= 5.1",
